@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { publicDataFetch, peekPublicData, clearPublicDataMemory } from '../src/lib/publicDataClient.ts';
+import { publicDataFetch, peekPublicData, clearPublicDataMemory, rememberPreparedPublicData } from '../src/lib/publicDataClient.ts';
 const originalFetch=globalThis.fetch;
 const originalNow=Date.now;
 let now=1_000_000,calls=0,complete;
@@ -30,5 +30,30 @@ try {
   before=calls;await publicDataFetch('/api/market-quotes',{method:'POST',body:'{}'});assert.equal(calls,before+1);
   clearPublicDataMemory();globalThis.fetch=async()=>{calls++;return new Response(JSON.stringify({status:'unavailable',indices:[{price:100}]}));};
   before=calls;await publicDataFetch('/api/market-quotes');await publicDataFetch('/api/market-quotes');assert.equal(calls,before+2,'invalid 200 response must not poison cache');
+  clearPublicDataMemory();
+  const quote = (price, at) => ({ indices: [{ price }], _publicCache: {
+    state: 'fresh', storedAt: new Date(at).toISOString(),
+    refreshAt: new Date(at + 1000).toISOString(), expiresAt: new Date(at + 6000).toISOString(),
+  } });
+  const releases = [];
+  globalThis.fetch = () => new Promise(resolve => releases.push(value => resolve(Response.json(value))));
+  const key = '/api/market-quotes';
+  const old = publicDataFetch(key);
+  assert.equal(rememberPreparedPublicData(key, quote(201, now)), true);
+  releases.shift()(quote(199, now - 500));
+  assert.equal((await (await old).json()).indices[0].price, 201, 'late resource cannot replace a newer bootstrap');
+  assert.equal(peekPublicData(key).indices[0].price, 201);
+  const abandoned = publicDataFetch(key);
+  clearPublicDataMemory();
+  const current = publicDataFetch(key);
+  assert.equal(releases.length, 2);
+  releases.shift()(quote(202, now));
+  await abandoned;
+  assert.equal(peekPublicData(key), undefined, 'a cleared generation stays empty');
+  const joined = publicDataFetch(key);
+  assert.equal(releases.length, 1, 'old cleanup does not detach the new request');
+  releases.shift()(quote(203, now));
+  await Promise.all([current, joined]);
+  assert.equal(peekPublicData(key).indices[0].price, 203);
 } finally {clearPublicDataMemory();globalThis.fetch=originalFetch;Date.now=originalNow;}
 console.log('Public browser cache: reuse, independent aborts, bounded freshness, cloning, manual refresh and private API isolation passed.');

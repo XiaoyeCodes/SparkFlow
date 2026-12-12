@@ -13,7 +13,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 const prices = Array.from({ length: 520 }, (_, index) => ({
-  time: new Date(Date.UTC(2024, 0, index + 1)).toISOString().slice(0, 10),
+  time: new Date(Date.UTC(2026, 8, 15 - 519 + index)).toISOString().slice(0, 10),
   close: 470 + index * .28 + Math.sin(index / 12) * 8,
 }));
 const qqqPrices = prices.map((point, index) => ({
@@ -110,7 +110,9 @@ for (const viewport of [{ width: 1920, height: 1080 }, { width: 1024, height: 13
   test(`risk radar follows the command-center layout at ${viewport.width}px`, async ({ page }) => {
     await page.setViewportSize(viewport);
     await page.route('**/api/equity-report-chart?**', route => route.fulfill({ json: {
-      symbol: 'VOO', generatedAt: '2026-09-15T13:10:00.000Z', source: { label: '测试行情', url: 'https://example.com/voo' }, points: prices,
+      symbol: new URL(route.request().url()).searchParams.get('symbol'), generatedAt: '2026-09-15T13:10:00.000Z',
+      source: { label: '测试行情', url: 'https://example.com' },
+      points: new URL(route.request().url()).searchParams.get('symbol') === 'QQQ' ? qqqPrices : prices,
     } }));
     await page.route('**/api/ibkr-valuation/risk-radar**', route => route.fulfill({ json: valuation }));
     await mockRiskHistory(page);
@@ -118,6 +120,8 @@ for (const viewport of [{ width: 1920, height: 1080 }, { width: 1024, height: 13
 
     const command = page.getByRole('region', { name: '风险指数与量化建议' });
     await expect(command).toBeVisible();
+    await expect(page.locator('.page-enter')).toHaveCSS('filter', 'none');
+    await expect(page.locator('.page-enter')).toHaveCSS('will-change', 'transform');
     await expect(command.getByRole('meter', { name: '市场崩盘风险指数' })).toBeVisible();
     await expect(command).toContainText('量化建议');
     await expect(command).toContainText('VOO 历史双层风险');
@@ -324,7 +328,7 @@ test('risk radar refreshes a browser snapshot older than one hour', async ({ pag
   }, { cachedPrices: prices, cachedValuation: valuation, cachedHistory: historyFor('VOO') });
   await page.route('**/api/equity-report-chart?**', route => {
     priceCalls++;
-    return route.fulfill({ json: { symbol: 'VOO', generatedAt: '2026-09-16T13:10:00.000Z', source: { label: '测试行情', url: 'https://example.com/voo' }, points: prices } });
+    return route.fulfill({ json: { symbol: 'VOO', generatedAt: '2026-09-16T13:10:00.000Z', source: { label: '测试行情', url: 'https://example.com/voo' }, points: [...prices, { time: '2026-09-16', close: 600 }] } });
   });
   await page.route('**/api/ibkr-valuation/risk-radar**', route => {
     valuationCalls++;
@@ -374,4 +378,117 @@ test('risk radar rejects a recent empty browser cache and replaces it with usabl
     const saved = JSON.parse(localStorage.getItem('sparkflow.risk-radar.v5.VOO') || 'null');
     return saved?.valuation?.riskRadar?.marketCap?.current;
   })).toBe(62.8);
+});
+
+test('wrong-symbol prices never enter a score and reconnect repairs the page', async ({ page }) => {
+  let online = false;
+  await page.route('**/api/equity-report-chart?**', route => route.fulfill({ json: {
+    symbol: online ? 'VOO' : 'QQQ', generatedAt: valuation.fetchedAt,
+    source: { label: '测试行情', url: 'https://example.com' }, points: online ? prices : qqqPrices,
+  } }));
+  await page.route('**/api/ibkr-valuation?years=5', route => route.fulfill({ status: 503 }));
+  await page.route('**/api/ibkr-valuation/risk-radar**', route => route.fulfill({ json: valuation }));
+  await mockRiskHistory(page);
+  await page.goto('http://127.0.0.1:5187/risk-radar');
+  await expect(page.locator('.risk-alert')).toContainText('503');
+  await expect(page.getByRole('meter')).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem('sparkflow.risk-radar.v5.VOO'))).toBeNull();
+  online = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.getByRole('meter')).toBeVisible();
+  await expect(page.locator('.risk-alert')).toHaveCount(0);
+});
+
+test('fresh metadata cannot mask stale closes or overwrite newer accepted prices', async ({ page }) => {
+  let mode = 'expired';
+  await page.route('**/api/equity-report-chart?**', route => route.fulfill({ json: {
+    symbol: 'VOO', generatedAt: '2026-09-17T01:00:00Z', source: { label: '测试行情', url: 'https://example.com' },
+    points: mode === 'expired' ? prices.slice(0, -20) : mode === 'older' ? prices.slice(0, -1) : prices,
+  } }));
+  await page.route('**/api/ibkr-valuation?years=5', route => route.fulfill({ status: 503 }));
+  await page.route('**/api/ibkr-valuation/risk-radar**', route => route.fulfill({ json: valuation }));
+  await mockRiskHistory(page);
+  await page.goto('http://127.0.0.1:5187/risk-radar');
+  await expect(page.locator('.risk-alert')).toContainText('503');
+  await expect(page.getByRole('meter')).toHaveCount(0);
+  mode = 'current';
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.getByRole('meter')).toBeVisible();
+  await expect(page.getByText(/最新交易日 2026\/09\/15/)).toBeVisible();
+  const cache = () => page.evaluate(() => localStorage.getItem('sparkflow.risk-radar.v5.VOO'));
+  const saved = await cache();
+  expect(saved).toBeTruthy();
+  mode = 'older';
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('.risk-alert')).toContainText('保留较新的完整快照');
+  expect(await cache()).toBe(saved);
+});
+
+test('an expired archive restores comparisons only, then online replaces it with a live timeline', async ({ page }) => {
+  await page.route('**/api/equity-report-chart?**', route => route.fulfill({ json: {
+    symbol: 'VOO', generatedAt: valuation.fetchedAt, source: { label: '测试行情', url: 'https://example.com' }, points: prices,
+  } }));
+  await page.route('**/api/ibkr-valuation/risk-radar**', route => route.fulfill({ json: valuation }));
+  await mockRiskHistory(page);
+  let online = false;
+  const archive = { ...timeline, generatedAt: '2026-09-01T12:00:00Z' };
+  await page.addInitScript(payload => localStorage.setItem('sparkflow.risk-radar.timeline.v1',
+    JSON.stringify({ version: 1, storedAt: '2026-09-17T02:30:00Z', payload })), archive);
+  await page.route('**/api/risk-radar/timeline**', route => online ? route.fulfill({ json: timeline })
+    : route.fulfill({ status: 503, json: { recovery: { archive, failedSources: ['cape'] } } }));
+  await page.goto('http://127.0.0.1:5187/risk-radar');
+  await expect(page.locator('.risk-timeline-cache-state')).toContainText('历史存档');
+  await expect(page.locator('.risk-timeline-frame')).toBeVisible();
+  await expect(page.locator('.risk-history-reference article strong').first()).toHaveText(/^\d+$/);
+  await expect(page.locator('.risk-layer-summary article').last()).not.toContainText('覆盖 100%');
+  expect(await page.evaluate(() => localStorage.getItem('sparkflow.risk-radar.timeline.v1'))).toBeNull();
+  online = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('.risk-timeline-cache-state')).toContainText('历史快照已缓存');
+  await expect(page.locator('.risk-history-reference')).not.toContainText('存档');
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('sparkflow.risk-radar.timeline.v1') || 'null')?.payload?.generatedAt)).toBe(timeline.generatedAt);
+});
+
+test('an independent history failure leaves current inputs visible without caching an incomplete snapshot', async ({ page }) => {
+  await page.route('**/api/equity-report-chart?**', route => route.fulfill({ json: {
+    symbol: 'VOO', generatedAt: valuation.fetchedAt, source: { label: '测试行情', url: 'https://example.com' }, points: prices,
+  } }));
+  await page.route('**/api/ibkr-valuation/risk-radar**', route => route.fulfill({ json: valuation }));
+  await mockRiskHistory(page);
+  await page.route('**/api/risk-radar/history?**', route => route.fulfill({ status: 502 }));
+  await page.goto('http://127.0.0.1:5187/risk-radar');
+  await expect(page.locator('.risk-alert')).toContainText('历史对照数据暂不可用');
+  await expect(page.getByRole('meter')).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem('sparkflow.risk-radar.v5.VOO'))).toBeNull();
+});
+
+test('a pending timeline renders the dated preview before the shared refresh finishes', async ({ page }) => {
+  const archive = { ...timeline, generatedAt: '2026-09-01T12:00:00Z' };
+  await mockRiskHistory(page);
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const requests: Array<Record<string, string>> = [];
+  await page.route('**/api/risk-radar/timeline**', async route => {
+    requests.push(route.request().headers());
+    if (requests.length === 1) return route.fulfill({ status: 202, json: { recovery: { archive, refreshing: true } } });
+    await pending;
+    return route.fulfill({ status: 503, json: { recovery: { failedSources: ['cape'] } } });
+  });
+  await page.route('**/api/equity-report-chart?**', route => route.fulfill({ json: {
+    symbol: 'VOO', generatedAt: valuation.fetchedAt, source: { label: '测试行情', url: 'https://example.com' }, points: prices,
+  } }));
+  await page.route('**/api/ibkr-valuation/risk-radar**', route => route.fulfill({ json: valuation }));
+  try {
+    await page.goto('http://127.0.0.1:5187/risk-radar');
+    await expect(page.locator('.risk-timeline-cache-state')).toContainText('历史存档');
+    await expect(page.locator('.risk-timeline-frame')).toBeVisible();
+    await expect.poll(() => requests.length).toBe(2);
+    expect(requests[0].prefer).toBe('respond-async');
+    expect(requests[1]['x-sparkflow-archive']).toBe(archive.generatedAt);
+  } finally {
+    release();
+  }
+  await expect(page.locator('.risk-timeline .risk-alert')).toContainText('历史估值来源暂不可用');
+  await expect(page.locator('.risk-timeline-frame')).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem('sparkflow.risk-radar.timeline.v1'))).toBeNull();
 });

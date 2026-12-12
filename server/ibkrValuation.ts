@@ -1,10 +1,12 @@
+import { currentRiskContext } from '../src/lib/ibkr/valuationTypes.ts';
 import { createHash, randomBytes } from 'node:crypto';
-import { link, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { publicStateDirectory } from './runtimeConfig.ts';
 import type { Plugin } from 'vite';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ValuationDashboard, ValuationInputs, ValuationLookback } from '../src/lib/ibkr/valuationTypes.ts';
+import { isStoredSnapshot, scanAuditFiles, type StoredSnapshot } from './valuationAudit.ts';
 import { loadValuationInputs } from './ibkrValuationData.ts';
 import { computeValuationDashboard, VALUATION_RULES } from './ibkrValuationModel.ts';
 import { allowedLocalRequest, allowedPublicReadRequest } from './localRequest.ts';
@@ -13,13 +15,6 @@ const horizons: ValuationLookback[] = [1, 3, 5, 10];
 export const VALUATION_REFRESH_MS = 3600_000;
 export const VALUATION_PUBLIC_CACHE_SECONDS = 3_600;
 const RISK_RADAR_REPAIR_MS = 60_000;
-interface StoredSnapshot {
-  schemaVersion: 1;
-  id: string;
-  fetchedAt: string;
-  inputs: ValuationInputs;
-  windows: Record<ValuationLookback, ValuationDashboard & { snapshotId: string }>;
-}
 export function createValuationService(options: {
   stateDir?: string;
   load?: (options?: { force?: boolean }) => Promise<ValuationInputs>;
@@ -32,20 +27,8 @@ export function createValuationService(options: {
   let riskRadarRepairAt = 0;
   let restored: Promise<void> | undefined;
   let refreshError: string | null = null;
-  function isStoredSnapshot(value: unknown, expectedId: string): value is StoredSnapshot {
-    if (!value || typeof value !== 'object') return false;
-    const candidate = value as Partial<StoredSnapshot>;
-    if (candidate.schemaVersion !== 1 || candidate.id !== expectedId || !/^[a-f0-9]{24}$/.test(expectedId)
-      || typeof candidate.fetchedAt !== 'string' || !Number.isFinite(Date.parse(candidate.fetchedAt))
-      || candidate.inputs?.fetchedAt !== candidate.fetchedAt || !candidate.windows) return false;
-    return horizons.every(years => {
-      const item = candidate.windows?.[years];
-      return Boolean(item && item.snapshotId === expectedId && item.fetchedAt === candidate.fetchedAt
-        && item.lookbackYears === years && typeof item.rules?.version === 'string'
-        && item.audit?.inputs?.fetchedAt === candidate.fetchedAt && Array.isArray(item.metrics)
-        && Array.isArray(item.score?.contributions) && Array.isArray(item.chart?.points));
-    });
-  }
+  // Keep only validated metadata. An audit read still validates the entire file.
+  const auditIndex = new Map<string, { fingerprint: string; fetchedAt: string }>();
   async function readSnapshot(id: string): Promise<StoredSnapshot> {
     const value: unknown = JSON.parse(await readFile(path.join(directory, `${id}.json`), 'utf8'));
     if (!isStoredSnapshot(value, id)) throw new Error('快照文件格式无效');
@@ -66,6 +49,8 @@ export function createValuationService(options: {
     } finally {
       await unlink(temporary).catch(() => undefined);
     }
+    // A listing begun before the link won't include this snapshot.
+    if (scanning) await scanning;
     const saved = await history();
     // Retain a bounded public-market audit, without deleting any account records.
     await Promise.all(saved.slice(48).map(row => unlink(path.join(directory, `${row.id}.json`)).catch(() => undefined)));
@@ -78,6 +63,7 @@ export function createValuationService(options: {
         if (!/^[a-f0-9]{24}$/.test(pointer.id)) throw new Error('INVALID_POINTER');
         latest = await readSnapshot(pointer.id);
         checkedAt = Math.min(Date.now(), Number(pointer.checkedAt) || Date.parse(latest.fetchedAt));
+        refreshError = latest.inputs.series.cape?.retrievalWarning ?? null;
       } catch {
         const saved = await history();
         if (saved[0]) { latest = await readSnapshot(saved[0].id); checkedAt = Math.min(Date.now(), Date.parse(latest.fetchedAt)); }
@@ -107,7 +93,7 @@ export function createValuationService(options: {
       const snapshot = await persist({ schemaVersion: 1, id, fetchedAt: inputs.fetchedAt, inputs, windows });
       checkedAt = Date.now();
       latest = snapshot;
-      refreshError = null;
+      refreshError = inputs.series.cape?.retrievalWarning ?? null;
       const pointer = path.join(directory, `latest.${randomBytes(6).toString('hex')}.tmp`);
       try {
         await writeFile(pointer, JSON.stringify({ id: snapshot.id, checkedAt }), 'utf8');
@@ -116,6 +102,8 @@ export function createValuationService(options: {
       return snapshot;
     })().catch(error => {
       refreshError = '行情更新失败，保留上次缓存';
+      console.warn('[valuation] refresh failed', error instanceof Error && error.message === 'INCOMPLETE_RISK_RADAR_DATA'
+        ? 'incomplete risk inputs' : 'source or storage unavailable');
       if (latest) checkedAt = Date.now();
       throw error;
     }).finally(() => { pending = null; });
@@ -139,22 +127,50 @@ export function createValuationService(options: {
     };
   }
   function riskRadarComplete(view: ValuationDashboard) {
-    const snapshots = [view.riskRadar.marketCap, view.riskRadar.gdp, view.riskRadar.cape,
-      view.riskRadar.treasury2y, view.treasury, view.sentiment];
-    return snapshots.every(item => item?.eligible && typeof item.current === 'number' && Number.isFinite(item.current));
+    // The radar uses each ETF's current P/E, not the five-year percentile.
+    // Both must be usable before caching the combined response as complete.
+    return currentRiskContext(view)
+      && ['pe', 'qqqPe'].every(id => {
+        const metric = view.metrics.find(item => item.id === id);
+        return metric && metric.status !== 'missing' && metric.status !== 'stale'
+          && metric.current !== null && Number.isFinite(metric.current) && metric.current > 0
+          && Date.parse(metric.asOf || '') >= Date.now() - 10 * 86_400_000
+          && Date.parse(metric.asOf || '') <= Date.now() + 86_400_000;
+      });
   }
   function bundle(snapshot: StoredSnapshot) {
     return structuredClone({ id: snapshot.id, fetchedAt: snapshot.fetchedAt, windows: snapshot.windows });
   }
+  let scanning: Promise<{ id: string; fetchedAt: string }[]> | null = null;
   async function history() {
-    const files = await readdir(directory).catch(() => [] as string[]);
+    scanning ??= scan().finally(() => { scanning = null; });
+    return (await scanning).map(row => ({ ...row }));
+  }
+  async function scan() {
+    const files = (await readdir(directory).catch(() => [] as string[])).filter(file => /^[a-f0-9]{24}\.json$/.test(file));
+    const available = new Set(files);
+    for (const file of auditIndex.keys()) if (!available.has(file)) auditIndex.delete(file);
     const values: { id: string; fetchedAt: string }[] = [];
-    // Read one audit at a time because each can contain four full historical windows.
-    for (const file of files.filter(file => /^[a-f0-9]{24}\.json$/.test(file))) {
-      try {
-        const value = await readSnapshot(file.slice(0, -5));
-        values.push({ id: value.id, fetchedAt: value.fetchedAt });
-      } catch { /* A damaged or old-schema record must not block new snapshots. */ }
+    const changed = new Map<string, string>();
+    let bytes = 0;
+    await Promise.all(files.map(async file => {
+      const info = await stat(path.join(directory, file), { bigint: true }).catch(() => null);
+      if (!info?.isFile()) return;
+      const fingerprint = [info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+      const id = file.slice(0, -5);
+      const entry = auditIndex.get(file);
+      if (entry?.fingerprint === fingerprint) {
+        values.push({ id, fetchedAt: entry.fetchedAt });
+      } else {
+        auditIndex.delete(file);
+        changed.set(id, fingerprint);
+        bytes += Number(info.size);
+      }
+    }));
+    const rows = await scanAuditFiles(directory, [...changed.keys()], bytes, readSnapshot);
+    for (const row of rows) {
+      auditIndex.set(row.id + '.json', { fingerprint: changed.get(row.id)!, fetchedAt: row.fetchedAt });
+      values.push(row);
     }
     return values.sort((a, b) => Date.parse(b.fetchedAt) - Date.parse(a.fetchedAt) || a.id.localeCompare(b.id));
   }
@@ -173,7 +189,8 @@ export function createValuationService(options: {
       // A transient source failure used to leave a fresh-looking empty snapshot
       // in memory for an hour. Repair it synchronously, while throttling repair
       // work so concurrent public visitors still share one upstream refresh.
-      if (!riskRadarComplete(view) && Date.now() - riskRadarRepairAt >= RISK_RADAR_REPAIR_MS) {
+      const needsRepair = !riskRadarComplete(view) || Boolean(refreshError && refreshError !== snapshot.inputs.series.cape?.retrievalWarning);
+      if (needsRepair && !pending && !force && Date.now() - riskRadarRepairAt >= RISK_RADAR_REPAIR_MS) {
         riskRadarRepairAt = Date.now();
         try {
           snapshot = await refresh(true);
@@ -220,7 +237,7 @@ export function ibkrValuationPlugin(): Plugin {
           const force = url.searchParams.get('fresh') === '1' && allowedLocalRequest(req.headers, req.socket.localPort ?? 0);
           res.setHeader('X-SparkFlow-Refresh-Mode', force ? 'forced-local' : 'scheduled-cache');
           const payload = await service.riskRadar(force);
-          const cacheControl = force ? 'no-store' : payload.complete
+          const cacheControl = force || payload.cache.error || payload.cache.refreshing ? 'no-store' : payload.complete
             ? `public, max-age=300, s-maxage=${VALUATION_PUBLIC_CACHE_SECONDS}, stale-while-revalidate=86400`
             : 'no-store';
           return send(200, payload, cacheControl);

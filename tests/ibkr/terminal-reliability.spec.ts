@@ -9,7 +9,7 @@ test('VT and economic expectations render independently; slow CNN and failed quo
   const waiting = new Promise<void>(resolve => { release = resolve; });
   const metric = (id: string, value: number) => ({ id, label: id, value, display: value.toFixed(2), change: 0.1,
     updatedAt: recovered ? new Date(now + 10_000).toISOString() : timestamp,
-    status: 'delayed', sourceUrl: 'https://fred.stlouisfed.org/series/VIXCLS', history: [], provider: 'FRED' });
+    status: 'delayed', sourceUrl: `https://www.tradingview.com/symbols/CBOE-${id.toUpperCase()}/`, history: [], provider: 'TradingView' });
   await page.route('**/api/**', async route => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/global-macro-global-equity') {
@@ -25,6 +25,9 @@ test('VT and economic expectations render independently; slow CNN and failed quo
     }
     if (url.pathname === '/api/global-risk-sentiment/vix') {
       vixCalls++;
+      if (vixCalls === 2) return route.fulfill({ json: {
+        metric: { ...metric('vix', 88.88), provider: 'FRED', sourceUrl: 'https://fred.stlouisfed.org/series/VIXCLS' },
+      } });
       if (vixCalls > 1 && !recovered) return route.fulfill({ status: 503, json: {} });
       return route.fulfill({ json: { metric: metric('vix', recovered ? 15.31 : 15.21) } });
     }
@@ -41,6 +44,9 @@ test('VT and economic expectations render independently; slow CNN and failed quo
     await expect.poll(() => vixCalls).toBeGreaterThan(1);
     await expect.poll(() => vtCalls).toBeGreaterThan(1);
     await expect(page.locator('.macro-vt-name')).toContainText('159.50');
+    await expect(page.locator('.macro-risk-switcher')).toContainText('15.21');
+    await page.clock.fastForward(60_001);
+    await expect.poll(() => vixCalls).toBeGreaterThan(2);
     await expect(page.locator('.macro-risk-switcher')).toContainText('15.21');
     recovered = true;
     await page.clock.fastForward(60_001);

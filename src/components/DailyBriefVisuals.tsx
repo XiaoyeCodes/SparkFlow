@@ -51,6 +51,11 @@ function BtcKeyLevelsChart({ data, btc }: { data?: DailyBriefEditorialSnapshot; 
   const path = points.map((point, index) => `${index ? "L" : "M"}${x(index).toFixed(1)},${y(point.value).toFixed(1)}`).join(" ");
   const supportY = supportHigh !== null && supportLow !== null ? y(supportHigh) : null;
   const supportHeight = supportY !== null && supportLow !== null ? Math.max(2, y(supportLow) - supportY) : 0;
+  // The 82-unit gutter fits one price per line, including six-digit BTC.
+  const labelX = width - 4;
+  const resistanceLabelY = resistance === null ? top + 14 : y(resistance) + 4;
+  const supportLabelY = Math.min(height - bottom, Math.max(resistanceLabelY + 14,
+    supportY === null ? height - bottom : supportY + supportHeight / 2 - 2));
   const latest = points[points.length - 1]!;
   const fearGreed = (data?.sentiment.cryptoHistory || []).filter((point) => Number.isFinite(point.value) && point.value >= 0 && point.value <= 100).slice(-30);
   const fearGreedPath = fearGreed.map((point, index) => {
@@ -69,8 +74,14 @@ function BtcKeyLevelsChart({ data, btc }: { data?: DailyBriefEditorialSnapshot; 
     <path d={`${path} L${x(points.length - 1)},${height - bottom} L${left},${height - bottom} Z`} fill="url(#brief-btc-fill)" />
     <path className="brief-btc-line" d={path} />
     <circle cx={x(points.length - 1)} cy={y(latest.value)} r="4" className="brief-btc-dot" />
-    {resistance !== null ? <text className="brief-chart-label is-amber" x={width - right + 8} y={y(resistance) + 4}>阻力 {moneyShort(resistance)}</text> : <text className="brief-chart-label is-amber" x={width - right + 8} y={top + 14}>阻力未确认</text>}
-    {supportY !== null && supportLow !== null && supportHigh !== null ? <text className="brief-chart-label is-rose" x={width - right + 8} y={supportY + supportHeight / 2 + 4}>支撑 {moneyShort(supportLow)}–{moneyShort(supportHigh)}</text> : <text className="brief-chart-label is-rose" x={width - right + 8} y={height - bottom}>支撑未确认</text>}
+    <text className="brief-chart-label is-amber" textAnchor="end" x={labelX} y={resistanceLabelY}>
+      {resistance === null ? '阻力未确认' : `阻力 ${moneyShort(resistance)}`}
+    </text>
+    <text className="brief-chart-label is-rose" textAnchor="end" x={labelX} y={supportLabelY}>
+      {supportLow !== null && supportHigh !== null
+        ? <>支撑 {moneyShort(supportLow)}<tspan x={labelX} dy="12">–{moneyShort(supportHigh)}</tspan></>
+        : '支撑未确认'}
+    </text>
     <text className="brief-chart-label is-jade" x={Math.max(left, x(points.length - 1) - 42)} y={Math.max(top + 10, y(latest.value) - 10)}>{moneyShort(latest.value)}</text>
     <text className="brief-chart-date" x={left} y={height - 7}>{points[0]!.time.slice(5).replace("-", "/")}</text>
     <text className="brief-chart-date" textAnchor="end" x={width - right} y={height - 7}>{latest.time.slice(5).replace("-", "/")}</text>
@@ -106,7 +117,7 @@ function BinanceLongShortPie({ data }: { data?: DailyBriefEditorialSnapshot }) {
   const ratio = futures?.longShortRatio ?? null;
   const sentiment = data?.derivativesSentiment;
   const score = sentiment?.score ?? null;
-  if (long === null || short === null || ratio === null || score === null || !sentiment) return <div className="brief-viz-empty">Binance BTC 合约多空情绪同步中</div>;
+  if (long === null || short === null || ratio === null || score === null || !sentiment) return <div className="brief-viz-empty">Binance BTC 合约数据尚未齐全，后台将自动重试</div>;
   const updatedAt = futures?.updatedAt ? new Date(futures.updatedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) : "—";
   const tone = score >= 58 ? "偏多" : score <= 42 ? "偏空" : "均衡";
   const takerRatio = sentiment.takerBuySellRatio;
@@ -159,7 +170,7 @@ export function DailyBriefVisualDashboard({ data, analysis, summary, btc }: { da
   return <div className="brief-viz-dashboard">
     <div className="brief-viz-primary-grid">
       <VizCard index="01 / MACRO" title="宏观资产强弱" source="Yahoo Finance · 延迟行情" className="is-macro"><MacroBars data={data} /></VizCard>
-      <VizCard index="02 / CRYPTO" title="BTC 价格与关键区间" source={data?.btcTechnical?.source || 'BTC/USDT · UTC 日线'} className="is-btc"><BtcKeyLevelsChart data={data} btc={btc} /></VizCard>
+      <VizCard index="02 / CRYPTO" title="BTC 价格与关键区间" source={(data?.btcTechnical?.source || 'BTC/USDT · UTC 日线') + (btc?.historyCachedAt ? ' · 缓存' : '')} className="is-btc"><BtcKeyLevelsChart data={data} btc={btc} /></VizCard>
     </div>
     <div className="brief-viz-secondary-grid">
       <VizCard index="02A / CNN" title="CNN 7 项情绪指标" source="CNN · 实时" className="is-cnn"><CnnFearGreedComponents data={data} /></VizCard>

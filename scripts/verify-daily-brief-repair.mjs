@@ -1,3 +1,4 @@
+import { createBriefHyperliquid, HYPE_PRICE, HYPE_HISTORY } from '../server/dailyBriefHyperliquid.ts';
 import { withinBriefDeadline } from '../server/dailyBriefDeadline.ts';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -71,8 +72,14 @@ const fakeMarket = {
   spot: async symbols => { selectedSpotSymbols = symbols; cryptoRequests.push('spot'); return transportBody; },
   history: async symbol => { cryptoRequests.push(`klines?symbol=${symbol}USDT`); return transportBody; },
 };
-const cryptoLoader = new Function('fetchBriefText', 'finiteNumber', 'round', 'editorialMetric', 'editorialAssetDisplay', 'dailyBriefCryptoMarket', 'hasBriefCryptoHistory', 'withinBriefDeadline', `${compiled}; return fetchEditorialCryptoData;`)(
-  async url => { cryptoRequests.push(url); return transportBody; },
+const hype = createBriefHyperliquid(async url => {
+  cryptoRequests.push(url);
+  if (url === HYPE_PRICE) throw Object.assign(new Error('HTTP 429'), { status: 429, retryAfter: '59' });
+  return JSON.stringify({ id: 'hype-hyperliquid', symbol: 'HYPE', last_updated: new Date(now).toISOString(),
+    quotes: { USD: { price: 30, percent_change_24h: 0 } } });
+}, false, () => now);
+const cryptoLoader = new Function('HYPE_PRICE', 'HYPE_HISTORY', 'briefHype', 'fetchBriefText', 'finiteNumber', 'round', 'editorialMetric', 'editorialAssetDisplay', 'dailyBriefCryptoMarket', 'hasBriefCryptoHistory', 'withinBriefDeadline', `${compiled}; return fetchEditorialCryptoData;`)(
+  HYPE_PRICE, HYPE_HISTORY, hype, async url => { cryptoRequests.push(url); return transportBody; },
   value => value == null || !Number.isFinite(Number(value)) ? null : Number(value),
   (value, digits) => Number(value.toFixed(digits)),
   (value, display) => ({ ...metric(value), display }), (_symbol, value) => String(value ?? '—'), fakeMarket, hasBriefCryptoHistory, withinBriefDeadline);
@@ -97,6 +104,26 @@ const historyOnly = await cryptoLoader([10], base().editorial);
 assert.equal(cryptoRequests.length, 1); assert.match(cryptoRequests[0], /klines\?symbol=BTCUSDT/);
 assert.equal(historyOnly.crypto.find(q => q.symbol === 'BTC').history.length, 40, 'history survives failed spot quote');
 assert.ok(historyOnly.btcTechnical);
+
+cryptoRequests.length = 0;
+const partial = base();
+const hypeHistory = [{ time: '2026-09-13', value: 29 }, { time: date, value: 28 }];
+partial.editorial.crypto.push({ symbol: 'HYPE', price: null, history: hypeHistory });
+partial.editorial.assetGroups = [{ id: 'crypto', items: structuredClone(partial.editorial.crypto) }];
+const hypeRepair = createDailyBriefRepairTasks({ ...loaders, crypto: cryptoLoader }).find(task => task.id === 'crypto:8');
+assert.ok(hypeRepair.needed(partial));
+(await hypeRepair.load(partial))(partial);
+assert.equal(hypeRepair.needed(partial), false);
+assert.equal(cryptoRequests.length, 2);
+assert.equal(cryptoRequests[0], HYPE_PRICE);
+assert.match(cryptoRequests[1], /coinpaprika/);
+for (const quote of [partial.editorial.crypto[0], partial.editorial.assetGroups[0].items[0]]) {
+  assert.equal(quote.price, 30);
+  assert.equal(quote.changePercent, 0);
+  assert.deepEqual(quote.history, hypeHistory);
+  assert.match(quote.sourceUrl, /coinpaprika/);
+  assert.equal(quote.updatedAt, new Date(now).toISOString());
+}
 
 // Real disk service: simultaneous visitors share repair; restart reuses repaired edition.
 const root = await mkdtemp(path.join(tmpdir(), 'sparkflow-brief-repair-'));

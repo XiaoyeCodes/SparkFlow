@@ -1,3 +1,4 @@
+import { currentRiskContext } from '../lib/ibkr/valuationTypes';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -87,6 +88,16 @@ type RiskTimelinePayload = {
     error: string | null;
   };
 };
+type RiskRecovery = {
+  archive?: RiskTimelinePayload;
+  stress?: Partial<Record<Ticker, Pick<RiskTimelinePoint, 'date'> & {
+    values: Pick<RiskValues, 'creditSpread' | 'nfci' | 'vix' | 'debtService' | 'priorCurveMin'>;
+  }>>;
+  failedSources?: string[];
+};
+class TimelineUnavailable extends Error {
+  constructor(readonly recovery: RiskRecovery) { super('风险历史暂不可用'); }
+}
 type RiskTimelineCacheEnvelope = { version: 1; storedAt: string; payload: RiskTimelinePayload };
 type RiskRadarCacheEnvelope = {
   version: 5;
@@ -134,12 +145,14 @@ function finite(value: number | null | undefined): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
+const dateFormat = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' });
+const dateTimeFormat = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+});
+
 function formatDate(value: string | null | undefined, withTime = false) {
-  if (!value || !Number.isFinite(Date.parse(value))) return '时间待确认';
-  return new Intl.DateTimeFormat('zh-CN', {
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    ...(withTime ? { hour: '2-digit', minute: '2-digit', hour12: false } : {}),
-  }).format(new Date(value));
+  const time = Date.parse(value || '');
+  return Number.isFinite(time) ? (withTime ? dateTimeFormat : dateFormat).format(time) : '时间待确认';
 }
 
 function normalizedWeights(weights: Weights) {
@@ -251,32 +264,51 @@ function compactValuation(value: RiskRadarValuation): RiskRadarValuation {
 
 function completeRiskInputs(value: RiskRadarValuation | null | undefined, ticker?: Ticker) {
   if (!value) return false;
-  const snapshots = [value.riskRadar?.marketCap, value.riskRadar?.gdp, value.riskRadar?.cape,
-    value.riskRadar?.treasury2y, value.treasury, value.sentiment];
-  return snapshots.every(item => item?.eligible && finite(item.current))
+  return currentRiskContext(value)
     && (!ticker || recentValuation(value.valuations?.[ticker]) !== null);
 }
 
 function completePriceHistory(value: PricePayload | null | undefined): value is PricePayload {
-  return (value?.points?.filter(point => finite(point.close) && point.close > 0).length ?? 0) >= REQUIRED_PRICE_POINTS;
+  if (!value || !value.source?.label || !Array.isArray(value.points)) return false;
+  const now = Date.now();
+  const generated = Date.parse(value.generatedAt);
+  if (!Number.isFinite(generated) || generated > now + 60_000 || now - generated > RISK_CACHE_MAX_MS) return false;
+  let last = -Infinity, valid = 0;
+  for (const point of value.points) {
+    if (!point || !finite(point.close) || point.close <= 0) continue;
+    const time = Date.parse(point.time);
+    if (!Number.isFinite(time) || time <= last || time > now + 60_000) return false;
+    last = time;
+    valid++;
+  }
+  // Fresh response metadata cannot renew a stale closing price.
+  return valid >= REQUIRED_PRICE_POINTS && now - last <= RISK_CACHE_MAX_MS;
+}
+
+function lastCloseTime(value: PricePayload) {
+  for (let i = value.points.length - 1; i >= 0; i--) {
+    const row = value.points[i];
+    if (finite(row?.close) && row.close > 0) return Date.parse(row.time);
+  }
+  return -Infinity;
 }
 
 function completeHistoricalRisk(value: RiskRadarHistory | null | undefined, ticker: Ticker): value is RiskRadarHistory {
-  return value?.ticker === ticker && value.events?.length === 3 && value.events.every((event) => (
+  return value?.ticker === ticker && !!value.source?.label && !!value.valuationSource?.label && Array.isArray(value.events) && value.events.length === 3 && value.events.every((event) => (
     event.date && [event.marketCapRatio, event.cape, event.tenYear, event.twoYear, event.fear,
       event.price, event.sma, event.pe, event.volatility, event.drawdown].every(finite)
   ));
 }
 
 function recentValuation(metric: InstrumentValuation | undefined) {
-  if (!metric || !finite(metric.current)) return null;
+  if (!metric || !finite(metric.current) || metric.current <= 0 || metric.status === 'stale' || metric.status === 'missing') return null;
   const asOf = Date.parse(metric.asOf || '');
   if (!Number.isFinite(asOf) || asOf > Date.now() + 86_400_000 || Date.now() - asOf > 10 * 86_400_000) return null;
   return metric.current;
 }
 
 function instrumentRiskStats(value: PricePayload | null) {
-  const closes = (value?.points || []).map(point => point.close).filter(close => finite(close) && close > 0);
+  const closes = (value?.points || []).map(point => point?.close).filter(close => finite(close) && close > 0);
   if (closes.length < 61) return { volatility: null, drawdown: null };
   const recent = closes.slice(-61);
   const returns = recent.slice(1).map((close, index) => Math.log(close / recent[index]));
@@ -299,7 +331,8 @@ function readRiskCache(ticker: Ticker): RiskRadarCacheEnvelope | null {
     const storedAt = Date.parse(parsed?.storedAt || '');
     if (parsed?.version !== 5 || parsed.ticker !== ticker || !Number.isFinite(storedAt)
       || storedAt > Date.now() + 60_000 || Date.now() - storedAt > RISK_CACHE_MAX_MS
-      || !completePriceHistory(parsed.prices) || !completeRiskInputs(parsed.valuation as RiskRadarValuation | undefined, ticker)
+      || !completePriceHistory(parsed.prices) || ![ticker, ticker === 'VOO' ? 'SPX' : 'NDX'].includes(parsed.prices.symbol)
+      || !completeRiskInputs(parsed.valuation as RiskRadarValuation | undefined, ticker)
       || !completeHistoricalRisk(parsed.history as RiskRadarHistory | undefined, ticker)) {
       window.localStorage.removeItem(`${RISK_CACHE_PREFIX}${ticker}`);
       return null;
@@ -320,11 +353,19 @@ function writeRiskCache(ticker: Ticker, prices: PricePayload, valuation: RiskRad
   } catch { return null; }
 }
 
-function validTimelinePayload(value: RiskTimelinePayload | null | undefined): value is RiskTimelinePayload {
+function validTimelinePayload(value: RiskTimelinePayload | null | undefined, historicalOnly = false): value is RiskTimelinePayload {
   if (!value || !Number.isFinite(Date.parse(value.generatedAt || '')) || !Array.isArray(value.series) || value.series.length !== 2) return false;
-  return value.series.every(series => (series.ticker === 'VOO' || series.ticker === 'QQQ')
+  const generated = Date.parse(value.generatedAt);
+  if (generated > Date.now() + 60_000 || (!historicalOnly && Date.now() - generated > TIMELINE_CACHE_MAX_MS)) return false;
+  return new Set(value.series.map(series => series?.ticker)).size === 2
+    && Array.isArray(value.sources) && Array.isArray(value.methodology)
+    && value.series.every(series => (series?.ticker === 'VOO' || series?.ticker === 'QQQ')
     && Number.isFinite(Date.parse(series.firstDate)) && Number.isFinite(Date.parse(series.lastDate))
-    && Array.isArray(series.points) && series.points.length > 1);
+    && Array.isArray(series.points) && series.points.length > 1
+    && series.points.every((point, index) => point?.values && Date.parse(point.date) <= generated
+      && finite(point.values.price) && point.values.price > 0
+      && Object.values(point.values).every(entry => entry === null || finite(entry))
+      && (!index || point.date > series.points[index - 1].date)));
 }
 
 function readTimelineCache(): RiskTimelineCacheEnvelope | null {
@@ -391,7 +432,7 @@ function GaugeDial({ score }: { score: number | null }) {
 }
 
 function ReadOnlyMetric({ label, value, unit, snapshot }: { label: string; value: number | null; unit: string; snapshot: ValuationSnapshot | undefined }) {
-  const state = snapshot?.eligible ? '已同步' : value !== null ? '已过期' : '待更新';
+  const state = snapshot?.retrievalWarning ? '缓存观测' : snapshot?.eligible ? '已同步' : value !== null ? '已过期' : '待更新';
   const digits = unit === '%' ? 2 : unit.includes('100') ? 0 : 1;
   return <article className={`risk-readonly-input ${snapshot?.eligible ? 'is-live' : 'is-stale'}`}>
     <header><span>{label}</span><b><LockKeyhole size={10} />只读</b></header>
@@ -410,22 +451,40 @@ function TimelineMetric({ label, value, unit, source, sourceUrl, asOf }: { label
   </article>;
 }
 
-async function fetchJson(url: string, timeoutMs: number, cache: RequestCache = 'default') {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, { headers: { Accept: 'application/json' }, signal: controller.signal, cache });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
-    return payload;
-  } finally {
-    window.clearTimeout(timer);
+// Page-scoped flights share public reads across rapid ticker changes. Requests
+// with explicit refresh flags use their own key and cannot be lost to a poll.
+function createRiskReader() {
+  const flights = new Map<string, { request: Promise<unknown>; controller: AbortController }>();
+  function read(url: string, timeoutMs: number, cache: RequestCache = 'default', headers?: Record<string, string>) {
+    const pending = flights.get(url);
+    if (pending) return pending.request;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    const request = fetch(url, { headers: { Accept: 'application/json', ...headers }, signal: controller.signal, cache })
+      .then(async response => {
+        if (response.status === 503 && url.startsWith('/api/risk-radar/timeline')) {
+          const body = await response.json();
+          if (body?.recovery) throw new TimelineUnavailable(body.recovery);
+        }
+        if (!response.ok) throw new Error(`风险数据请求失败（HTTP ${response.status}）`);
+        return response.json();
+      }).finally(() => {
+        window.clearTimeout(timer);
+        if (flights.get(url)?.controller === controller) flights.delete(url);
+      });
+    flights.set(url, { request, controller });
+    return request;
   }
+  return { read, dispose() {
+    for (const { controller } of flights.values()) controller.abort();
+    flights.clear();
+  } };
 }
 
-function RiskTimelineChart({ ticker, payload, weights, loading, refreshing, error, cacheStoredAt, current }: {
+function RiskTimelineChart({ ticker, payload, archived, weights, loading, refreshing, error, cacheStoredAt, current }: {
   ticker: Ticker;
   payload: RiskTimelinePayload | null;
+  archived: boolean;
   weights: DualWeights;
   loading: boolean;
   refreshing: boolean;
@@ -435,6 +494,8 @@ function RiskTimelineChart({ ticker, payload, weights, loading, refreshing, erro
 }) {
   const [cursor, setCursor] = useState<{ fraction: number; frameX: number; frameWidth: number } | null>(null);
   const [mode, setMode] = useState<'overall' | 'vulnerability' | 'stress'>('overall');
+  const currentScore = !archived && current?.ticker === ticker ? current[mode] : null;
+  const currentDate = archived ? undefined : current?.date;
   const model = useMemo(() => {
     const series = payload?.series.find(item => item.ticker === ticker);
     if (!series) return null;
@@ -443,12 +504,11 @@ function RiskTimelineChart({ ticker, payload, weights, loading, refreshing, erro
       const score = mode === 'overall' ? result.overall : result[mode].score;
       return score === null ? [] : [{ ...point, score }];
     });
-    const currentScore = current?.[mode] ?? null;
-    if (current?.ticker === ticker && currentScore !== null && current.date && points.length) {
+    if (currentScore !== null && currentDate && points.length) {
       const last = points[points.length - 1];
-      const livePoint = { ...last, date: current.date, score: currentScore };
-      if (Date.parse(current.date) > Date.parse(last.date)) points.push(livePoint);
-      else if (current.date === last.date) points[points.length - 1] = livePoint;
+      const livePoint = { ...last, date: currentDate, score: currentScore };
+      if (Date.parse(currentDate) > Date.parse(last.date)) points.push(livePoint);
+      else if (currentDate === last.date) points[points.length - 1] = livePoint;
     }
     if (points.length < 2) return null;
     const latest = points[points.length - 1];
@@ -470,23 +530,32 @@ function RiskTimelineChart({ ticker, payload, weights, loading, refreshing, erro
     const startTick = Math.ceil(firstYear / 5) * 5;
     const years = [firstYear, ...Array.from({ length: Math.max(0, Math.floor((lastYear - startTick) / 5) + 1) }, (_, index) => startTick + index * 5), lastYear]
       .filter((year, index, list) => list.indexOf(year) === index && year >= firstYear && year <= lastYear);
-    return { path, points, proxyLabel: series.proxyLabel, firstYear, lastYear,
+    return { path, points, times: points.map(point => Date.parse(point.date)), proxyLabel: series.proxyLabel, firstYear, lastYear,
       minTime, maxTime, width, height, left, right, top, bottom, plotWidth, plotHeight, x, y, years };
-  }, [current, mode, payload, ticker, weights]);
+  }, [currentDate, currentScore, mode, payload, ticker, weights]);
 
   const hovered = useMemo(() => {
     if (!model || cursor === null) return null;
     const time = model.minTime + cursor.fraction * (model.maxTime - model.minTime);
-    return model.points.reduce((best, point) => Math.abs(Date.parse(point.date) - time) < Math.abs(Date.parse(best.date) - time) ? point : best);
+    const { times, points } = model;
+    let low = 0, high = times.length - 1;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (times[mid] < time) low = mid + 1;
+      else high = mid;
+    }
+    // On a midpoint preserve the original (earlier) observation.
+    return points[low && time - times[low - 1] <= times[low] - time ? low - 1 : low];
   }, [cursor, model]);
 
   return <section className="risk-panel risk-timeline" aria-label="近30年风险得分走势">
     <header className="risk-timeline-heading">
       <div><span>DUAL-LAYER RISK RECONSTRUCTION</span><h2>近 30 年双层风险走势</h2><p>潜在脆弱性 + 即时市场压力 · 月末/本月最新交易日 · 当前权重实时重算</p></div>
-      <div className="risk-timeline-tools"><span className={`risk-timeline-cache-state${payload?.cache?.stale ? ' is-stale' : ''}`}><RefreshCw size={11} className={refreshing || payload?.cache?.refreshing ? 'is-spinning' : ''}/>{refreshing || payload?.cache?.refreshing ? '正在更新历史快照' : payload?.cache?.stale ? '旧缓存 · 等待更新' : '历史快照已缓存'}{payload?.cache?.checkedAt || cacheStoredAt ? ` · ${formatDate(payload?.cache?.checkedAt || cacheStoredAt, true)}` : ''}</span><div className="risk-timeline-mode" aria-label="选择历史风险层">{([
+      <div className="risk-timeline-tools"><span className={`risk-timeline-cache-state${payload?.cache?.stale ? ' is-stale' : ''}`}><RefreshCw size={11} className={refreshing || payload?.cache?.refreshing ? 'is-spinning' : ''}/>{archived ? `历史存档 · 截至 ${formatDate(payload?.period?.end)}` : refreshing || payload?.cache?.refreshing ? '正在更新历史快照' : payload?.cache?.stale ? '旧缓存 · 等待更新' : '历史快照已缓存'}{payload?.cache?.checkedAt || cacheStoredAt ? ` · ${formatDate(payload?.cache?.checkedAt || cacheStoredAt, true)}` : ''}</span><div className="risk-timeline-mode" aria-label="选择历史风险层">{([
         ['overall', '综合状态'], ['vulnerability', '潜在脆弱性'], ['stress', '即时压力'],
       ] as const).map(([value, label]) => <button type="button" key={value} aria-pressed={mode === value} onClick={() => setMode(value)}>{label}</button>)}</div></div>
     </header>
+    {error && model ? <p role="status" className="risk-alert">{error}</p> : null}
     {loading && !model ? <div className="risk-timeline-state"><RefreshCw className="is-spinning" size={18}/>正在重建历史月度得分…</div> : error && !model ? <div className="risk-timeline-state is-error"><AlertTriangle size={18}/>{error}</div> : model ? <>
       <div className="risk-timeline-frame" onMouseLeave={() => setCursor(null)}>
         <svg viewBox={`0 0 ${model.width} ${model.height}`} role="img" aria-labelledby="risk-timeline-title risk-timeline-desc" onMouseMove={event => {
@@ -550,6 +619,21 @@ export function RiskRadar() {
   const [initialTimelineCache] = useState(() => readTimelineCache());
   const [ticker, setTicker] = useState<Ticker>('VOO');
   const requestId = useRef(0);
+  const reader = useMemo(createRiskReader, []);
+  const fetchJson = reader.read;
+  const activeTicker = useRef<Ticker | null>(null);
+  const repair = useRef(false);
+  const timelineActive = useRef(false);
+  const timelineId = useRef(0);
+  const timelineRef = useRef(initialTimelineCache?.payload ?? null);
+  const archiveRef = useRef<RiskTimelinePayload>();
+  useEffect(() => () => {
+    requestId.current++;
+    timelineId.current++;
+    activeTicker.current = null;
+    timelineActive.current = false;
+    reader.dispose();
+  }, [reader]);
   const snapshotSlot = useRef<HTMLDivElement>(null);
   const [reservedHeight, setReservedHeight] = useState(0);
   const [weights] = useState<Weights>(DEFAULT_WEIGHTS);
@@ -567,32 +651,27 @@ export function RiskRadar() {
   const [timelineLoading, setTimelineLoading] = useState(!initialTimelineCache);
   const [timelineRefreshing, setTimelineRefreshing] = useState(false);
   const [timelineError, setTimelineError] = useState('');
+  const [recovery, setRecovery] = useState<RiskRecovery | null>(null);
 
-  const load = useCallback(async (force = false, revalidate = false) => {
+  const load = useCallback(async (force = false) => {
+    if (activeTicker.current === ticker && !force) return;
+    activeTicker.current = ticker;
     const id = ++requestId.current;
     const saved = readRiskCache(ticker);
-    if (!force && saved) {
-      setPrices(saved.prices);
-      setValuation(saved.valuation);
-      setHistory(saved.history);
-      setCacheStoredAt(saved.storedAt);
-      setLoading(false);
-      if (!revalidate && Date.now() - Date.parse(saved.storedAt) < RISK_CACHE_FRESH_MS) return;
-    }
-    if (force || saved) setRefreshing(true);
-    else { setPrices(null); setValuation(null); setHistory(null); setLoading(true); }
+    const fresh = force || repair.current;
+    if (saved || force) setRefreshing(true);
     try {
       const [priceResult, valuationPayload, historyPayload] = await Promise.all([
         fetchJson(`/api/equity-report-chart?symbol=${ticker}&range=2y`, 9_000, 'no-cache').catch(() => null),
-        fetchJson(`/api/ibkr-valuation/risk-radar${force ? '?fresh=1' : ''}`, 15_000, force ? 'no-store' : 'no-cache'),
-        fetchJson(`/api/risk-radar/history?ticker=${ticker}`, 15_000, 'no-cache'),
+        fetchJson(`/api/ibkr-valuation/risk-radar${fresh ? '?fresh=1' : ''}`, 42_000, fresh ? 'no-store' : 'no-cache'),
+        fetchJson(`/api/risk-radar/history?ticker=${ticker}`, 15_000, 'no-cache').catch(() => null),
       ]);
       if (id !== requestId.current) return;
       const nextValuation = valuationPayload as RiskRadarValuation;
-      const nextHistory = historyPayload as RiskRadarHistory;
+      const nextHistory = historyPayload as RiskRadarHistory | null;
       let nextPrices = priceResult as PricePayload | null;
       let note = '';
-      if (!completePriceHistory(nextPrices)) {
+      if (!completePriceHistory(nextPrices) || nextPrices?.symbol !== ticker) {
         const fullValuation = await fetchJson('/api/ibkr-valuation?years=5', 15_000, force ? 'no-cache' : 'default') as ValuationDashboard;
         if (id !== requestId.current) return;
         const indexKey = ticker === 'VOO' ? 'spx' : 'ndx';
@@ -603,90 +682,153 @@ export function RiskRadar() {
           source: { label: `${proxy.source} · ${ticker} 趋势代理`, url: proxy.sourceUrl || 'https://fred.stlouisfed.org/' },
           points: proxy.points.map(point => ({ time: point.date, close: point.value })),
         };
+        if (!completePriceHistory(nextPrices)) throw new Error(`${ticker} 与对应指数历史均不足以计算均线`);
         note = `${ticker} ETF 日线暂不可用，当前使用 ${nextPrices.symbol} 缓存作为趋势代理。`;
       }
       const compact = compactValuation(nextValuation);
-      if (!completeRiskInputs(compact, ticker) || !completeHistoricalRisk(nextHistory, ticker)) {
-        if (saved) {
-          setPrices(saved.prices);
-          setValuation(saved.valuation);
-          setHistory(saved.history);
-          setCacheStoredAt(saved.storedAt);
-          setError('自动更新暂未取得完整官方数据，继续显示最近一次成功缓存。');
-        } else {
+      if (saved && (lastCloseTime(nextPrices) < lastCloseTime(saved.prices)
+        || Date.parse(compact.fetchedAt) < Date.parse(saved.valuation.fetchedAt)
+        || Date.parse(compact.valuations?.[ticker]?.asOf || '') < Date.parse(saved.valuation.valuations?.[ticker]?.asOf || ''))) {
+        setError('收到较旧的行情，保留较新的完整快照，一分钟内自动重试。');
+        return;
+      }
+      const hasInputs = completeRiskInputs(compact, ticker);
+      repair.current = !hasInputs;
+      if (!hasInputs) {
+        const missing = recentValuation(compact.valuations?.[ticker]) === null
+          ? `${ticker} 市盈率过期或缺失` : '官方指标过期或尚未齐全';
+        if (!saved) {
           setPrices(nextPrices);
-          setValuation(compact);
+          setHistory(null);
+          setValuation(null);
           setCacheStoredAt(null);
-          setError('官方数据正在补齐，页面将在一分钟内自动重试。');
         }
+        setError(`${missing}，${saved ? '保留最近一次完整快照，' : ''}一分钟内自动重试。`);
         return;
       }
       setPrices(nextPrices);
       setValuation(compact);
-      setHistory(nextHistory);
-      setCacheStoredAt(writeRiskCache(ticker, nextPrices, compact, nextHistory));
-      setError(note);
+      if (completeHistoricalRisk(nextHistory, ticker)) {
+        setHistory(nextHistory);
+        setCacheStoredAt(writeRiskCache(ticker, nextPrices, compact, nextHistory));
+      } else {
+        // Historical reference events are independent from the current gauge.
+        setHistory(saved?.history ?? null);
+        setCacheStoredAt(null);
+        note += `历史对照数据暂不可用，${saved ? '保留上次历史对照，' : ''}一分钟内自动重试。`;
+      }
+      setError([note, compact.cache?.error].filter(Boolean).join(' '));
     } catch (reason) {
       if (id !== requestId.current) return;
       setError(saved ? '自动更新暂不可用，继续显示本地缓存。' : reason instanceof Error ? reason.message : '风险数据暂不可用');
     } finally {
       if (id === requestId.current) {
+        activeTicker.current = null;
         setLoading(false); setRefreshing(false); setReservedHeight(0);
       }
     }
-  }, [ticker]);
+  }, [ticker, fetchJson]);
 
-  const loadTimeline = useCallback(async (force = false, revalidate = false) => {
-    const saved = readTimelineCache();
-    if (!force && saved) {
-      setTimeline(saved.payload);
-      setTimelineCacheStoredAt(saved.storedAt);
-      setTimelineLoading(false);
-      if (!revalidate && Date.now() - Date.parse(saved.storedAt) < RISK_CACHE_FRESH_MS) return;
+  const loadTimeline = useCallback(async (force = false) => {
+    if (timelineActive.current && !force) return;
+    timelineActive.current = true;
+    const id = ++timelineId.current;
+    const existing = timelineRef.current;
+    if (existing && Date.now() - Date.parse(existing.generatedAt) > TIMELINE_CACHE_MAX_MS) {
+      timelineRef.current = null;
+      setTimeline(null);
+      setTimelineCacheStoredAt(null);
+      archiveRef.current = existing;
+      setRecovery({ archive: existing });
+      setTimelineError('历史快照已过期，仅供历史对照，正在更新。');
     }
     setTimelineRefreshing(true);
-    if (!saved) setTimelineLoading(true);
+    if (!timelineRef.current) setTimelineLoading(true);
     try {
-      const payload = await fetchJson(`/api/risk-radar/timeline${force ? '?refresh=1' : ''}`, 60_000, force ? 'no-store' : 'no-cache') as RiskTimelinePayload;
+      const request = (preview: boolean) => fetchJson(`/api/risk-radar/timeline${force ? '?refresh=1' : ''}`,
+        60_000, force ? 'no-store' : 'no-cache', archiveRef.current
+          ? { 'X-SparkFlow-Archive': archiveRef.current.generatedAt } : preview ? { Prefer: 'respond-async' } : undefined);
+      const first = await request(!force && !timelineRef.current) as RiskTimelinePayload | { recovery: RiskRecovery };
+      if (id !== timelineId.current) return;
+      let payload: RiskTimelinePayload;
+      if (first && 'recovery' in first) {
+        const { archive, stress } = first.recovery;
+        if (!validTimelinePayload(archive, true)) throw new Error('RISK_TIMELINE_INVALID');
+        archiveRef.current = archive;
+        setRecovery({ archive, stress });
+        setTimelineError('正在更新历史走势，存档不参与当前评分。');
+        payload = await request(false) as RiskTimelinePayload;
+        if (id !== timelineId.current) return;
+      } else payload = first;
       if (!validTimelinePayload(payload)) throw new Error('RISK_TIMELINE_INVALID');
-      setTimeline(payload);
-      setTimelineCacheStoredAt(writeTimelineCache(payload));
+      const old = timelineRef.current;
+      if (old && Date.parse(old.generatedAt) > Date.parse(payload.generatedAt)) throw new Error('RISK_TIMELINE_OLDER');
+      if (old?.generatedAt !== payload.generatedAt || old.cache?.checkedAt !== payload.cache?.checkedAt
+        || old.cache?.refreshing !== payload.cache?.refreshing || old.cache?.stale !== payload.cache?.stale
+        || old.cache?.error !== payload.cache?.error) {
+        timelineRef.current = payload;
+        setTimeline(payload);
+        setTimelineCacheStoredAt(writeTimelineCache(payload));
+      }
+      archiveRef.current = undefined;
+      setRecovery(null);
       setTimelineError(payload.cache?.error || '');
-    } catch {
-      setTimelineError(saved ? '历史走势更新失败，继续显示最近一次成功缓存。' : '历史走势暂时无法加载，请稍后刷新。');
+    } catch (error) {
+      if (id !== timelineId.current) return;
+      if (!timelineRef.current && error instanceof TimelineUnavailable) {
+        const { archive, failedSources, stress } = error.recovery;
+        if (validTimelinePayload(archive, true) && (!archiveRef.current || archive.generatedAt > archiveRef.current.generatedAt)) {
+          archiveRef.current = archive;
+        }
+        const historical = archiveRef.current;
+        setRecovery({ archive: historical, stress });
+        const reason = failedSources?.some(key => key === 'cape' || key === 'spxPe') ? '历史估值来源暂不可用' : '历史数据暂未齐全';
+        setTimelineError(reason + (historical ? '，仅展示历史存档，存档不参与当前评分。' : '，一分钟内自动重试。'));
+        return;
+      }
+      setTimelineError(timelineRef.current ? '历史走势更新失败，继续显示最近一次成功缓存。'
+        : archiveRef.current ? '历史更新失败，存档不参与当前评分，联网后或一分钟内自动重试。'
+          : '历史走势暂时无法加载，联网后或一分钟内自动重试。');
     } finally {
-      setTimelineLoading(false);
-      setTimelineRefreshing(false);
+      if (id === timelineId.current) {
+        timelineActive.current = false;
+        setTimelineLoading(false);
+        setTimelineRefreshing(false);
+      }
     }
-  }, []);
+  }, [fetchJson]);
 
   useEffect(() => {
-    const sync = () => { if (document.visibilityState === 'visible') void load(false, true); };
+    const sync = () => { if (!document.hidden) void load(); };
     sync();
     const timer = window.setInterval(sync, 60_000);
     document.addEventListener('visibilitychange', sync);
-    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', sync); };
+    window.addEventListener('online', sync);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', sync);
+      window.removeEventListener('online', sync);
+    };
   }, [load]);
 
   useEffect(() => {
-    const sync = () => { if (document.visibilityState === 'visible') void loadTimeline(false, true); };
+    const sync = () => { if (!document.hidden) void loadTimeline(); };
     sync();
     const timer = window.setInterval(sync, 60_000);
     document.addEventListener('visibilitychange', sync);
-    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', sync); };
+    window.addEventListener('online', sync);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', sync);
+      window.removeEventListener('online', sync);
+    };
   }, [loadTimeline]);
 
   useEffect(() => {
     if (!timeline?.cache?.refreshing) return;
-    const timer = window.setTimeout(() => { void loadTimeline(false, true); }, 20_000);
-    return () => window.clearTimeout(timer);
-  }, [loadTimeline, timeline?.cache?.refreshing]);
-
-  useEffect(() => {
-    if (!valuation || completeRiskInputs(valuation, ticker)) return;
-    const timer = window.setInterval(() => { void load(true); }, 60_000);
+    const timer = window.setInterval(() => { if (!document.hidden) void loadTimeline(); }, 20_000);
     return () => window.clearInterval(timer);
-  }, [load, ticker, valuation]);
+  }, [loadTimeline, timeline?.cache?.refreshing]);
 
   useEffect(() => {
     if (!guideOpen) return;
@@ -708,19 +850,35 @@ export function RiskRadar() {
     const bounds = snapshotSlot.current?.getBoundingClientRect();
     setReservedHeight(bounds && bounds.top < 0 ? bounds.height : 0);
     requestId.current++;
-    setLoading(true);
+    activeTicker.current = null;
+    repair.current = false;
+    const saved = readRiskCache(value);
+    setPrices(saved?.prices ?? null);
+    setValuation(saved?.valuation ?? null);
+    setHistory(saved?.history ?? null);
+    setCacheStoredAt(saved?.storedAt ?? null);
+    setRefreshing(false);
+    setLoading(!saved);
     setError('');
     setTicker(value);
   }
 
   const priceSeries = useMemo(() => {
-    const points = (prices?.points || []).filter(point => finite(point.close) && point.close > 0);
+    // Only the final chart and its preceding 199 closes feed these SMAs.
+    const points = (prices?.points || []).filter(point => finite(point?.close) && point.close > 0).slice(-REQUIRED_PRICE_POINTS);
     return points.map((point, index) => ({ ...point, sma: index >= SMA_DAYS - 1
       ? points.slice(index + 1 - SMA_DAYS, index + 1).reduce((sum, row) => sum + row.close, 0) / SMA_DAYS : NaN }))
       .filter(point => finite(point.sma)).slice(-CHART_DAYS);
   }, [prices]);
-  const timelineSeries = useMemo(() => timeline?.series.find(series => series.ticker === ticker) ?? null, [ticker, timeline]);
-  const latestTimelinePoint = timelineSeries?.points[timelineSeries.points.length - 1] ?? null;
+  // Only historical comparisons can read an archive. Never append a current point to it.
+  const comparisonPayload = timeline ?? recovery?.archive;
+  const comparisonSeries = comparisonPayload?.series.find(series => series.ticker === ticker);
+  const archived = !timeline && Boolean(recovery?.archive);
+  const lastStress = recovery?.stress?.[ticker];
+  const stressAge = Date.now() - Date.parse(lastStress?.date || '');
+  const latestTimelinePoint = timeline ? comparisonSeries?.points[comparisonSeries.points.length - 1]
+    : stressAge >= 0 && stressAge <= 7 * 86_400_000 && lastStress?.values
+      && Object.values(lastStress.values).every(value => value === null || finite(value)) ? lastStress : null;
   const current = priceSeries[priceSeries.length - 1];
   const instrumentStats = useMemo(() => instrumentRiskStats(prices), [prices]);
   const cachedAt = cacheStoredAt ? Date.parse(cacheStoredAt) : NaN;
@@ -780,35 +938,36 @@ export function RiskRadar() {
     { id: 's-resteep', label: '倒挂后重新陡峭', eyebrow: 'CURVE RE-STEEPENING', value: values.priorCurveMin == null || result.scores.spread === null ? '—' : `${(result.scores.spread - values.priorCurveMin).toFixed(2)}%`, score: dualResult.scores.stress.resteepening, weight: dualWeights.stress.resteepening, contribution: dualResult.stress.contribution.resteepening, detail: '过去18个月出现倒挂后，曲线快速重新陡峭视为压力阶段信号', source: 'U.S. Treasury / FRED · DGS10 − DGS2', sourceUrl: 'https://fred.stlouisfed.org/series/T10Y2Y' },
   ];
   const factors = [...vulnerabilityFactors, ...stressFactors];
-  const historical = (history?.events || []).map(item => {
+  const historical = useMemo(() => (history?.events || []).map(item => {
     const year = item.label.match(/^\d{4}/)?.[0] || item.date.slice(0, 4);
-    const candidates = (timelineSeries?.points || []).filter(point => point.date.startsWith(year)).map(point => ({ point, risk: calculateDualRisk(point.values, dualWeights) }));
+    const candidates = (comparisonSeries?.points || []).filter(point => point.date.startsWith(year)).map(point => ({ point, risk: calculateDualRisk(point.values, dualWeights) }));
     candidates.sort((left, right) => (right.risk.overall ?? -1) - (left.risk.overall ?? -1));
     const selected = candidates[0];
     const point = selected?.point;
     const score = selected?.risk ?? null;
     return { ...item, date: point?.date ?? item.date, score: score?.overall ?? null, vulnerability: score?.vulnerability.score ?? null, stress: score?.stress.score ?? null };
-  });
-  const comparison = [{ label: '当前市场', date: formatDate(prices?.generatedAt), score: dualResult.overall }, ...historical];
-  const pricePath = chartPath(priceSeries, 'close');
-  const smaPath = chartPath(priceSeries, 'sma');
-  const snapshotReady = prices && valuation && history?.ticker === ticker;
+  }), [history, comparisonSeries, dualWeights]);
+  const comparison = [{ label: '当前市场', date: formatDate(current?.time), score: dualResult.overall }, ...historical];
+  const pricePath = useMemo(() => chartPath(priceSeries, 'close'), [priceSeries]);
+  const smaPath = useMemo(() => chartPath(priceSeries, 'sma'), [priceSeries]);
+  const snapshotReady = prices && current && Date.now() - Date.parse(current.time) <= RISK_CACHE_MAX_MS
+    && valuation && completeRiskInputs(valuation, ticker);
 
-  return <PageTransition><div className="risk-radar-page"><div className="risk-radar-shell">
+  return <PageTransition releaseBlur><div className="risk-radar-page"><div className="risk-radar-shell">
     <header className="risk-hero">
       <div><span className="risk-kicker"><Gauge size={15} /> US STOCK CRASH MONITOR</span><h1>美股风险雷达</h1><p>双层模型分别识别危机前脆弱性与危机中的即时市场压力</p></div>
       <div className="risk-hero-actions"><RiskTickerSwitch ticker={ticker} onSelect={selectTicker} />
         <button type="button" className="risk-refresh" onClick={() => void refreshAll()} disabled={refreshing || timelineRefreshing}><RefreshCw size={15} className={refreshing || timelineRefreshing ? 'is-spinning' : ''} />{refreshing || timelineRefreshing ? '更新中' : '刷新数据'}</button></div>
     </header>
     <div className="risk-snapshot-slot" ref={snapshotSlot} style={{ minHeight: !snapshotReady && loading ? reservedHeight : undefined }}>
-    {error ? <div className="risk-alert" role="alert"><AlertTriangle size={16} />{error}{prices && valuation && history ? '，继续显示上次成功数据。' : ''}</div> : null}
+    {error ? <div className="risk-alert" role="alert"><AlertTriangle size={16} />{error}</div> : null}
     {loading && !snapshotReady ? <div className="risk-loading"><RefreshCw className="is-spinning" size={20} />正在读取行情与历史风险快照…</div> : null}
     {snapshotReady ? <>
       <section className={`risk-command ${band.tone}`} aria-label="风险指数与量化建议">
         <div className="risk-command-meter">
           <span className="risk-command-eyebrow">{targetLabel} 综合风险状态</span>
           <GaugeDial score={dualResult.overall} />
-          <div className="risk-meter-foot"><span className={`risk-status ${staleBrowserCache ? 'is-stale' : ''}`}><i />{syncLabel}</span><strong title="风险模型使用美股日线收盘数据；每小时检查一次，新的交易日数据通常在美股收盘后形成。">最新交易日 {formatDate(prices.generatedAt)} · 系统检查 {formatDate(checkedAt, true)}</strong></div>
+          <div className="risk-meter-foot"><span className={`risk-status ${staleBrowserCache ? 'is-stale' : ''}`}><i />{syncLabel}</span><strong title="风险模型使用美股日线收盘数据；每小时检查一次，新的交易日数据通常在美股收盘后形成。">最新交易日 {formatDate(current?.time)} · 系统检查 {formatDate(checkedAt, true)}</strong></div>
         </div>
         <div className="risk-command-intelligence">
           <header><BrainCircuit size={21}/><h2>量化建议</h2></header>
@@ -825,7 +984,7 @@ export function RiskRadar() {
             </article>
           </div>
           <article className="risk-advice-card"><span>MODEL GUIDANCE / 模型建议</span><h3>{band.label}<small>（{band.zone}）</small></h3><p>{band.summary}</p></article>
-          <section className="risk-history-reference"><header><span>VS</span><h3>{ticker} 历史双层风险</h3></header><p>{ticker === 'VOO' ? 'VOO 成立前采用 SPY 标普500历史代理。' : 'QQQ 从2000年起按可用因子归一化；早期P/E缺失不会伪造。'} 综合状态取脆弱性与即时压力中的较高值：</p><div>{historical.map(item => <article key={item.label}><small>{item.label.replace(/\s.*$/, '')}</small><strong>{item.score === null ? '—' : Math.round(item.score)}</strong><span>脆弱 {item.vulnerability?.toFixed(0) ?? '—'} · 压力 {item.stress?.toFixed(0) ?? '—'}</span></article>)}</div></section>
+          <section className="risk-history-reference"><header><span>VS</span><h3>{ticker} 历史双层风险</h3></header><p>{archived ? '历史对照使用存档。' : ''}{ticker === 'VOO' ? 'VOO 成立前采用 SPY 标普500历史代理。' : 'QQQ 从2000年起按可用因子归一化；早期P/E缺失不会伪造。'} 综合状态取脆弱性与即时压力中的较高值：</p><div>{historical.map(item => <article key={item.label}><small>{item.label.replace(/\s.*$/, '')}</small><strong>{item.score === null ? '—' : Math.round(item.score)}</strong><span>脆弱 {item.vulnerability?.toFixed(0) ?? '—'} · 压力 {item.stress?.toFixed(0) ?? '—'}</span></article>)}</div></section>
         </div>
       </section>
 
@@ -842,7 +1001,7 @@ export function RiskRadar() {
           <button type="button" className="risk-guide-trigger" aria-haspopup="dialog" aria-expanded={guideOpen} onClick={() => setGuideOpen(true)}><BookOpen size={17}/><span>使用说明<small>评分与权重</small></span></button>
         </header>
         <div className="risk-stress-chart"><div className="risk-stress-thresholds" aria-hidden="true"><span>警戒线 40</span><span>高风险线 70</span></div><div className="risk-stress-list">{comparison.map((item, index) => { const score = item.score; return <div key={item.label}><span><strong>{index === 0 ? `${ticker} 当前（Now）` : item.label}</strong><small>{item.date}</small></span><i><b className={score !== null && score >= RISK_DANGER_SCORE ? 'high' : score !== null && score >= RISK_WARNING_SCORE ? 'elevated' : ''} style={{ width: `${score === null ? 0 : Math.min(100, score)}%` }} /><em style={{ left: `${score === null ? 7 : Math.min(97, Math.max(7, score))}%` }}>{score === null ? '—' : score.toFixed(1)}</em></i></div>; })}</div></div>
-        <p>历史行情来自 {history.source.label}，历史估值来自 {history.valuationSource.label}。{ticker === 'VOO' ? 'VOO早期使用SPY代理；' : 'QQQ早期缺失P/E时按可用权重归一化；'}信用利差、NFCI、VIX、回撤和均线均采用对应月份数据。综合状态取两层较高值。</p>
+        <p>{history ? `历史行情来自 ${history.source.label}，历史估值来自 ${history.valuationSource.label}。` : '历史对照数据待恢复。'}{archived ? '历史评分采用存档。' : ''}{ticker === 'VOO' ? 'VOO早期使用SPY代理；' : 'QQQ早期缺失P/E时按可用权重归一化；'}信用利差、NFCI、VIX、回撤和均线均采用对应月份数据。综合状态取两层较高值。</p>
       </section>
 
       {guideOpen ? createPortal(<div className="risk-guide-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setGuideOpen(false); }}>
@@ -884,10 +1043,11 @@ export function RiskRadar() {
     </div>
     <EtfGravityCard key={ticker} symbol={valuationTicker} refresh={chartRefresh} />
     <ForwardPeCard key={'pe-' + ticker} ticker={ticker} refresh={chartRefresh} years={peRange} onRangeChange={setPeRange} />
-    {timeline || snapshotReady ? <>
+    {timeline || timelineError || snapshotReady || recovery?.archive ? <>
       <RiskTimelineChart
         ticker={ticker}
-        payload={timeline}
+        payload={comparisonPayload ?? null}
+        archived={archived}
         weights={dualWeights}
         loading={timelineLoading}
         refreshing={timelineRefreshing}

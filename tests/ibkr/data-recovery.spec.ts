@@ -11,6 +11,7 @@ test('BTC chart and sidebar recover without regenerating the brief or clearing o
   const metric = { value: null, display: '暂无数据', source: 'fixture', sourceUrl: 'https://example.com', status: 'unavailable' };
   const points = Array.from({ length: 90 }, (_, i) => ({ time: new Date(Math.floor(now / 86400_000) * 86400_000 - (89 - i) * 86400_000).toISOString().slice(0, 10), value: 60000 + i * 50 }));
   let firstEditionReady = false, recovered = false, reads = 0, regenerations = 0, aiRequests = 0;
+  let levelsReady = false;
   const payload = () => {
     const crypto = ['BTC', 'ETH', 'SOL'].map((symbol, index) => ({ symbol, name: symbol, price: recovered ? [65000, 2000, 75][index] : null,
       changePercent: recovered ? 1 : null, history: recovered ? points : [] }));
@@ -19,7 +20,7 @@ test('BTC chart and sidebar recover without regenerating the brief or clearing o
       markets: [], macro: [], news: [], sources: [], errors: [], portfolio: { connected: false, positions: [] },
       editorial: { generatedAt: stamp, issue: 1, indices: [], stocks: [], crypto,
         macroAssets: [{ symbol: 'QQQ', name: 'QQQ', price: 500, changePercent: 1 }], marketSeries: [], events: [],
-        btcTechnical: recovered ? { source: 'OKX BTC/USDT · UTC 1D OHLCV', lookbackDays: 89, atr14: 1000, resistance: null, supportLow: null, supportHigh: null, calculatedAt: stamp } : null,
+        btcTechnical: recovered ? { source: 'OKX BTC/USDT · UTC 1D OHLCV', lookbackDays: 89, atr14: 1000, resistance: levelsReady ? 112200 : null, supportLow: levelsReady ? 98400 : null, supportHigh: levelsReady ? 100500 : null, calculatedAt: stamp } : null,
         assetGroups: [{ id: 'crypto', label: '加密', eyebrow: 'CRYPTO', description: '', items: crypto }],
         sentiment: { cryptoFearGreed: metric, stockFearGreed: metric, vix: metric, mvrvZScore: metric, lthSupplyRatio: metric, sopr: metric, stockComponents: [], cryptoHistory: [] },
         signals: { top: null, bottom: null, coverage: 0, methodology: '' },
@@ -59,6 +60,27 @@ test('BTC chart and sidebar recover without regenerating the brief or clearing o
   await expect(page.locator('.brief-viz-card.is-macro')).toContainText('+1.00%');
   expect(reads).toBeGreaterThan(before);
   expect(regenerations).toBe(0);
+  expect(aiRequests).toBe(aiBefore);
+  // Same generatedAt/updatedAt, but new chart inputs must still reach the DOM.
+  levelsReady = true;
+  await page.clock.fastForward(16_000);
+  const chart = page.locator('.brief-btc-chart');
+  await expect(chart).toContainText('$100.5k');
+  await expect(chart).toContainText('$98.4k');
+  await expect(chart).toContainText('$112.2k');
+  for (const width of [1920, 390, 1600]) {
+    await page.setViewportSize({ width, height: 1000 });
+    const fits = await chart.evaluate(svg => {
+      const bounds = svg.closest('.brief-viz-card')!.getBoundingClientRect();
+      const labels = svg.querySelectorAll<SVGTextElement>('.is-rose, .is-amber');
+      return labels.length === 2 && [...labels].every(label => {
+        const rect = label.getBoundingClientRect();
+        return rect.left >= bounds.left && rect.right <= bounds.right && rect.bottom <= bounds.bottom
+          && label.getBBox().x + label.getBBox().width <= 720;
+      });
+    });
+    expect(fits).toBe(true);
+  }
   expect(aiRequests).toBe(aiBefore);
   // A transport can hang after the user chooses a full refresh.
   // The next automatic GET must be able to run and keep the existing charts.

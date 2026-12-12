@@ -32,3 +32,8 @@
   .etf-gravity-metrics { margin-inline: 10px; grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
   .etf-gravity-metrics > div { padding: 8px 6px; }
 }
+
+.etf-gravity-slot { min-height: var(--plot-height); min-width: 0; }
+@media (max-width: 700px) {
+  .etf-gravity-slot { min-height: 485px; }
+}

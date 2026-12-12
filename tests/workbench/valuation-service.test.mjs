@@ -46,6 +46,7 @@ async function temporaryState(t) {
 }
 
 test('service coalesces simultaneous horizon and snapshot requests into one load', async t => {
+  t.mock.method(Date, 'now', () => Date.parse(NOW));
   const stateDir = await temporaryState(t);
   let calls = 0;
   let release;
@@ -128,9 +129,9 @@ test('new snapshots preserve older audit results and survive service recreation 
   const service = createValuationService({ stateDir, load: async () => { calls++; return input; } });
   const first = await service.snapshot();
   const preserved = structuredClone(first);
-  input = fixture('2026-09-09T00:00:00.000Z');
-  input.series.fearGreed.current = 0;
   clock += 60_000;
+  input = fixture(new Date(clock).toISOString());
+  input.series.fearGreed.current = 0;
   const second = await service.get(1, true);
   assert.notEqual(first.id, second.snapshotId);
   assert.notEqual(first.windows[1].score.value, second.score.value);
@@ -224,7 +225,7 @@ test('restart immediately restores the latest disk cache and stale reads refresh
   const first = await original.get(5);
   let calls = 0, release;
   const gate = new Promise(resolve => { release = resolve; });
-  const restarted = createValuationService({ stateDir, load: async () => { calls++; await gate; return fixture('2026-09-09T00:00:00Z'); } });
+  const restarted = createValuationService({ stateDir, load: async () => { calls++; await gate; return fixture(new Date(clock).toISOString()); } });
   assert.equal((await restarted.get(5)).snapshotId, first.snapshotId);
   assert.equal(calls, 0);
   clock += VALUATION_REFRESH_MS + 1;
@@ -257,6 +258,7 @@ test('a failed hourly update retains the previous disk snapshot and does not ret
 });
 
 test('risk radar repairs a fresh-looking persisted snapshot with missing inputs', async t => {
+  t.mock.method(Date, 'now', () => Date.parse('2026-09-09T00:00:00.000Z'));
   const stateDir = await temporaryState(t);
   const partial = fixture();
   for (const key of ['marketCap', 'gdp', 'cape', 'treasury2y']) {
@@ -293,4 +295,55 @@ test('an incomplete refresh cannot replace the last complete risk radar snapshot
   assert.equal(retained.complete, true);
   assert.equal(retained.riskRadar.marketCap.current, 80);
   assert.equal((await service.history()).length, 1);
+});
+
+test('history notices changed, corrupt, restored and removed audits even after indexing', async t => {
+  const stateDir = await temporaryState(t);
+  const service = createValuationService({ stateDir, load: async () => fixture() });
+  const snapshot = await service.snapshot();
+  const file = path.join(stateDir, 'valuation-audit', snapshot.id + '.json');
+  const saved = await readFile(file, 'utf8');
+  const expected = [{ id: snapshot.id, fetchedAt: snapshot.fetchedAt }];
+  assert.deepEqual(await service.history(), expected);
+  await writeFile(file, saved.replace('"schemaVersion":1', '"schemaVersion":0'));
+  assert.deepEqual(await service.history(), []);
+  await assert.rejects(service.audit(snapshot.id));
+  await writeFile(file, saved);
+  assert.deepEqual(await service.history(), expected);
+  await rm(file);
+  assert.deepEqual(await service.history(), []);
+});
+
+test('cached current P/E expires relative to today even when the audit considered it fresh', async t => {
+  const stateDir = await temporaryState(t);
+  let clock = Date.parse(NOW);
+  t.mock.method(Date, 'now', () => clock);
+  const original = createValuationService({ stateDir, load: async () => fixture() });
+  await original.snapshot();
+  clock += DAY * 11;
+  const restarted = createValuationService({ stateDir, load: async () => { throw new Error('offline'); } });
+  const old = await restarted.riskRadar();
+  assert.equal(old.complete, false);
+  assert.equal(old.valuations.VOO.current, 20);
+});
+
+test('a read at the edge of a model window never renews the monthly CAPE observation', async t => {
+  const stateDir = await temporaryState(t);
+  let clock = Date.parse(NOW);
+  t.mock.method(Date, 'now', () => clock);
+  const data = fixture();
+  data.series.cape.asOf = new Date(clock - 45 * DAY).toISOString();
+  data.series.cape.points = data.series.cape.points.filter(row => row.date <= data.series.cape.asOf.slice(0, 10));
+  let calls = 0;
+  const service = createValuationService({ stateDir, load: async () => {
+    if (calls++) throw Error('unavailable');
+    return data;
+  } });
+  const first = await service.riskRadar();
+  assert.equal(first.complete, true);
+  clock += 1;
+  const expired = await service.riskRadar();
+  assert.equal(expired.complete, false);
+  assert.equal(expired.riskRadar.cape.asOf, first.riskRadar.cape.asOf);
+  assert.equal(calls, 2);
 });

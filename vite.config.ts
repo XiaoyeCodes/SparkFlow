@@ -66,7 +66,9 @@ import { ADDITIONAL_NEWS_SOURCES, createNewsFeedService, NEWS_RANKING_VERSION, p
 import { createSubscriptionStore, fetchPublicFeed, validateSubscription } from './server/newsSubscriptions';
 import { ibkrWorkbenchPlugin } from './server/ibkrWorkbench';
 import { ibkrValuationPlugin } from './server/ibkrValuation';
-import { getRiskRadarTimeline } from './server/riskRadarTimeline';
+import { alternateRoute } from './server/alternateRoute';
+import { createBriefHyperliquid, HYPE_HISTORY, HYPE_PRICE } from './server/dailyBriefHyperliquid';
+import { getRiskRadarTimeline, riskTimelineRecovery } from './server/riskRadarTimeline';
 import { loadGravityHistory } from './server/etfGravity';
 import { createNasdaqPeService, nasdaqPublicationReader } from './server/nasdaqForwardPe';
 import nasdaqPeSeed from './server/data/nasdaqForwardPe.json';
@@ -75,6 +77,7 @@ import { rankChinaMacroNews } from './src/lib/chinaMacroNews';
 import { parseEastmoneyRow } from './server/ibkrMarket';
 import { createDailyBriefService, getDailyBriefWindow } from './server/dailyBriefService';
 import { withinBriefDeadline } from './server/dailyBriefDeadline';
+import { briefRules, reconcileBrief } from './server/dailyBriefRules';
 import { createDailyBriefRepairTasks } from './server/dailyBriefRepairTasks';
 import { createDailyBriefCryptoMarket } from './server/dailyBriefCryptoMarket';
 import { hasBriefCryptoHistory } from './src/lib/dailyBriefCrypto';
@@ -9765,12 +9768,14 @@ async function getStoredAiRequestBody() {
 }
 
 function finiteNumber(value: unknown) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
   const number = Number(value);
   return Number.isFinite(number) ? number : null;
 }
 
 function compactMarket(item: any, fallbackId?: string): DailyBriefMarket {
-  const value = finiteNumber(item?.price ?? item?.value);
+  const raw = item?.price ?? item?.value;
+  const value = raw == null || raw === '' ? null : finiteNumber(raw);
   const display = typeof item?.display === 'string'
     ? item.display
     : value === null
@@ -9782,64 +9787,10 @@ function compactMarket(item: any, fallbackId?: string): DailyBriefMarket {
     symbol: String(item?.symbol || '').replace(/^\^/, ''),
     value,
     display,
-    changePercent: finiteNumber(item?.changePercent ?? item?.change),
+    changePercent: item?.changePercent == null && item?.change == null ? null : finiteNumber(item?.changePercent ?? item?.change),
     updatedAt: typeof item?.updatedAt === 'string' ? item.updatedAt : undefined,
     sourceUrl: typeof item?.sourceUrl === 'string' ? item.sourceUrl : undefined,
     status: typeof item?.status === 'string' ? item.status : undefined,
-  };
-}
-
-function summarizeRules(markets: DailyBriefMarket[], macro: DailyBriefMarket[], news: DailyBriefNews[], positions: DailyBriefPosition[]): DailyBriefSummary {
-  const changed = markets.filter((item) => item.changePercent !== null);
-  const average = changed.length ? changed.reduce((sum, item) => sum + (item.changePercent || 0), 0) / changed.length : 0;
-  const vix = macro.find((item) => item.id === 'vix');
-  const vixLevel = vix?.value ?? null;
-  const tone: DailyBriefSummary['tone'] = vixLevel !== null && vixLevel >= 28
-    ? 'risk'
-    : average <= -1
-      ? 'cautious'
-      : average >= 1
-        ? 'calm'
-        : 'balanced';
-  const regime = tone === 'risk' ? '风险偏好承压' : tone === 'cautious' ? '市场偏谨慎' : tone === 'calm' ? '风险偏好回暖' : '多空信号交错';
-  const ranked = [...changed].sort((left, right) => Math.abs(right.changePercent || 0) - Math.abs(left.changePercent || 0));
-  const highlights = ranked.slice(0, 3).map((item) => `${item.name}${(item.changePercent || 0) >= 0 ? '上涨' : '下跌'} ${Math.abs(item.changePercent || 0).toFixed(2)}%`);
-  if (news[0]) highlights.push(`高权重新闻：${news[0].title}`);
-  const risks = [
-    vixLevel !== null ? `VIX 当前 ${vixLevel.toFixed(2)}，${vixLevel >= 22 ? '波动风险偏高' : '尚未进入高波动区间'}` : 'VIX 数据暂不可用，避免把缺失值视为低风险',
-    ...ranked.filter((item) => (item.changePercent || 0) < 0).slice(0, 2).map((item) => `${item.name}弱于其他核心市场`),
-  ].slice(0, 3);
-  const watchlist = [
-    '观察美债收益率与美元是否同向走强',
-    '关注中港股开盘后的量价确认，不仅看隔夜叙事',
-    '重大新闻至少用第二个可靠来源交叉验证',
-  ];
-  const rating = tone === 'risk' ? '谨慎' : tone === 'cautious' ? '中性偏谨慎' : tone === 'calm' ? '中性偏积极' : '中性';
-  const score = tone === 'risk' ? 28 : tone === 'cautious' ? 42 : tone === 'calm' ? 66 : 52;
-  return {
-    headline: `${regime}，今天先确认价格与新闻是否相互印证。`,
-    regime,
-    tone,
-    highlights: highlights.slice(0, 3),
-    risks,
-    watchlist,
-    portfolioNotes: positions.length
-      ? [`已读取 ${positions.length} 个 IBKR 持仓；优先检查与今日波动最大的市场是否重叠。`]
-      : ['IBKR 暂未连接，本次简报不生成个性化持仓判断。'],
-    assessment: {
-      rating,
-      score,
-      confidence: changed.length >= 4 && news.length >= 3 ? '中' : '低',
-      rationale: `${regime}；评级由核心市场广度、VIX 与当日高权重新闻共同归纳。`,
-      advice: [
-        { label: '仓位纪律', detail: positions.length ? '先检查现有持仓与今日波动最大的资产是否重叠，避免因同一风险因子形成隐性集中。' : '未连接持仓，因此只给出市场层面的风险提示，不生成个性化仓位比例。' },
-        { label: '关键风险', detail: risks[0] || '波动率数据不足，暂不把安静行情视为低风险。' },
-        { label: '加密观察', detail: '结合 BTC 价格、现货 ETF 资金流与链上活跃度确认方向，单一指标不构成结论。' },
-        { label: '潜在机会', detail: '只跟踪价格与基本面信息相互印证的资产，避免因单日涨跌追逐叙事。' },
-        { label: '下周关注', detail: watchlist[0] || '关注下一个高影响事件及其对美元、美债收益率和核心风险资产的同步传导。' },
-      ],
-      disclaimer: '以上内容仅用于信息整理与风险检查，不构成任何投资建议。',
-    },
   };
 }
 
@@ -9989,24 +9940,33 @@ function unavailableEditorialMetric(label: string, source: string, sourceUrl: st
 const briefDirect = new Agent({ connections: 8 });
 const briefProxy = foreignProxyUrl ? new ProxyAgent({ uri: foreignProxyUrl, connections: 8 }) : undefined;
 
-async function fetchBriefRoute(url: string, route: FetchRoute, timeout: number) {
+async function fetchBriefRoute(url: string, route: FetchRoute, timeout: number, cancellation?: AbortSignal) {
   const isCnn = new URL(url).hostname === 'production.dataviz.cnn.io';
   const response = await undiciFetch(url, {
     dispatcher: route === 'proxy' && briefProxy ? briefProxy : briefDirect,
-    signal: AbortSignal.timeout(timeout),
+    signal: cancellation ? AbortSignal.any([cancellation, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
     headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json,text/plain,*/*',
       ...(isCnn ? { Referer: 'https://www.cnn.com/markets/fear-and-greed', Origin: 'https://www.cnn.com' } : {}) },
   });
   if (!response.ok) {
     await response.body?.cancel();
-    throw new Error(`HTTP ${response.status}`);
+    throw Object.assign(new Error(`HTTP ${response.status}`), {
+      status: response.status, retryAfter: response.headers.get('retry-after') || undefined,
+    });
   }
   return response.text();
 }
 
 async function fetchBriefText(url: string, timeout = 10_000) {
   if (!briefProxy) return fetchBriefRoute(url, 'direct', timeout);
-  const directFirst = new URL(url).hostname === 'api.alternative.me';
+  const host = new URL(url).hostname;
+  if (host === 'fapi.binance.com') {
+    // These independent GETs have a 16s outer deadline. Don't discard a
+    // healthy but slow configured route while the alternate is connecting.
+    return alternateRoute(signal => fetchBriefRoute(url, 'proxy', timeout, signal),
+      signal => fetchBriefRoute(url, 'direct', timeout, signal), 2200);
+  }
+  const directFirst = host === 'api.alternative.me';
   try {
     return await fetchBriefRoute(url, directFirst ? 'direct' : 'proxy', 4500);
   } catch {
@@ -10068,12 +10028,22 @@ async function fetchEditorialStockFearGreed() {
   };
 }
 
+// Up to 33 symbols share 8 connections per origin. A queued request should
+// not lose its healthy primary after 4.5 s while an alternate is being tried.
+// Race validated quotes, so an HTTP 200 error document cannot win.
+function readBriefYahooQuote(symbol: string, range: string) {
+  const via = (route: FetchRoute, signal?: AbortSignal) =>
+    readYahooMacroQuote(symbol, range, url => fetchBriefRoute(url, route, 12_500, signal));
+  if (!briefProxy) return via('direct');
+  return alternateRoute(signal => via('proxy', signal), signal => via('direct', signal), 3_500);
+}
+
 async function fetchEditorialYahooData() {
   const quotes = new Map<string, ReturnType<typeof readYahooMacroQuote>>();
   const load = (symbol: string) => {
     let quote = quotes.get(symbol);
     if (!quote) {
-      quote = withinBriefDeadline(readYahooMacroQuote(symbol, '3mo', fetchBriefText), 17_000);
+      quote = withinBriefDeadline(readBriefYahooQuote(symbol, '3mo'), 17_000);
       quotes.set(symbol, quote);
     }
     return quote;
@@ -10090,6 +10060,9 @@ async function fetchEditorialYahooData() {
     ? [[result.value.symbol, result.value.quote] as const]
     : []));
   const errors: string[] = [];
+  const requested = [...editorialAssetYahooConfigs, ...editorialMacroVisualYahooConfigs];
+  const failures = new Set(assetResults.flatMap((result, index) => result.status === 'rejected' ? [requested[index].yahooSymbol] : []));
+  if (failures.size) errors.push(`Yahoo 行情暂缺，后台补齐：${[...failures].join('、')}`);
   const usable = results.flatMap((result, index) => {
     if (result.status === 'rejected') {
       errors.push(`${configs[index][0]}：${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
@@ -10100,6 +10073,7 @@ async function fetchEditorialYahooData() {
   const compact = ({ symbol, name, quote }: typeof usable[number]) => ({
     symbol: symbol.replace(/^\^/, ''), name, price: finiteNumber(quote.price), changePercent: finiteNumber(quote.changePercent), marketState: 'DELAYED',
     sourceUrl: quote.sourceUrl,
+    updatedAt: quote.updatedAt,
     history: quote.history.slice(-63),
   });
   const indices = usable.filter((item) => editorialIndexConfigs.some(([symbol]) => symbol === item.symbol)).map(compact);
@@ -10126,6 +10100,7 @@ async function fetchEditorialYahooData() {
       changePercent: finiteNumber(quote?.changePercent),
       marketState: quote ? 'DELAYED' : 'UNAVAILABLE',
       sourceUrl: quote?.sourceUrl || `https://finance.yahoo.com/quote/${encodeURIComponent(config.yahooSymbol)}`,
+      updatedAt: quote?.updatedAt,
       history: quote?.history.slice(-63) || [],
     };
   });
@@ -10147,26 +10122,33 @@ async function fetchEditorialYahooData() {
 
 const dailyBriefCryptoMarket = createDailyBriefCryptoMarket({
   request: fetchBriefRoute,
+  hasProxy: Boolean(briefProxy),
   store: createPublicSnapshotStore(path.join(sparkflowStateDir, 'daily-brief-crypto')),
 });
+
+const briefHype = createBriefHyperliquid(fetchBriefRoute, Boolean(briefProxy));
 
 async function fetchEditorialCryptoData(only?: readonly number[], previous?: DailyBriefEditorialSnapshot) {
   const spotUrl = 'https://api.binance.com/api/v3/ticker/24hr?symbols=%5B%22BTCUSDT%22,%22ETHUSDT%22,%22SOLUSDT%22%5D';
   let part = 0;
-  const fetchPart = async (url: string) => {
-    const index = part++;
-    if (only && !only.includes(index)) throw new Error('本次无需重试此来源');
+  const fetchPart = async (index: number, url: string) => {
     if (index === 0) return dailyBriefCryptoMarket.spot(previous
       ? (['BTC', 'ETH', 'SOL'] as const).filter(symbol => {
-        const price = previous.crypto.find(q => q.symbol === symbol)?.price;
-        return !Number.isFinite(price ?? NaN) || !(Number(price) > 0);
+        const quote = previous.crypto.find(q => q.symbol === symbol);
+        return quote?.status === 'cached' || !Number.isFinite(quote?.price ?? NaN) || !(Number(quote?.price) > 0);
       })
       : undefined);
     if (index >= 10 && index <= 12) return dailyBriefCryptoMarket.history((['BTC', 'ETH', 'SOL'] as const)[index - 10]);
+    if (url === HYPE_PRICE) return briefHype.quote();
+    if (url === HYPE_HISTORY) return briefHype.history();
     return fetchBriefText(url);
   };
-  const resilientFetch = (url: string) => withinBriefDeadline(fetchPart(url), 16_000);
-  const [spotResult, fundingResult, openInterestResult, longShortResult, takerRatioResult, topPositionResult, openInterestHistoryResult, dominanceResult, hyperliquidResult, liquidationVenuesResult, btcHistoryResult, ethHistoryResult, solHistoryResult, hypeHistoryResult] = await Promise.allSettled([
+  const resilientFetch = (url: string) => {
+    const index = part++;
+    if (only && !only.includes(index)) return Promise.resolve('');
+    return withinBriefDeadline(fetchPart(index, url), 16_000);
+  };
+  const results = await Promise.allSettled([
     resilientFetch(spotUrl),
     resilientFetch('https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT'),
     resilientFetch('https://fapi.binance.com/fapi/v1/openInterest?symbol=BTCUSDT'),
@@ -10175,24 +10157,33 @@ async function fetchEditorialCryptoData(only?: readonly number[], previous?: Dai
     resilientFetch('https://fapi.binance.com/futures/data/topLongShortPositionRatio?symbol=BTCUSDT&period=5m&limit=1'),
     resilientFetch('https://fapi.binance.com/futures/data/openInterestHist?symbol=BTCUSDT&period=5m&limit=2'),
     resilientFetch('https://api.coinpaprika.com/v1/global'),
-    resilientFetch('https://api.coingecko.com/api/v3/simple/price?ids=hyperliquid&vs_currencies=usd&include_24hr_change=true'),
+    resilientFetch(HYPE_PRICE),
     resilientFetch('https://marginpad.io/api/v1/venues'),
     resilientFetch('https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=90'),
     resilientFetch('https://api.binance.com/api/v3/klines?symbol=ETHUSDT&interval=1d&limit=90'),
     resilientFetch('https://api.binance.com/api/v3/klines?symbol=SOLUSDT&interval=1d&limit=90'),
-    resilientFetch('https://api.coingecko.com/api/v3/coins/hyperliquid/market_chart?vs_currency=usd&days=90&interval=daily'),
+    resilientFetch(HYPE_HISTORY),
   ]);
+  // A selective repair must report an upstream failure, even when the
+  // edition still contains unrelated valid prices.
+  if (only?.length === 1) {
+    const selected = results[only[0]];
+    if (selected?.status === 'rejected') throw selected.reason;
+  }
+  const [spotResult, fundingResult, openInterestResult, longShortResult, takerRatioResult, topPositionResult,
+    openInterestHistoryResult, dominanceResult, hyperliquidResult, liquidationVenuesResult,
+    btcHistoryResult, ethHistoryResult, solHistoryResult, hypeHistoryResult] = results;
   const names: Record<string, string> = { BTCUSDT: '比特币', ETHUSDT: '以太坊', SOLUSDT: 'Solana' };
   const symbols: Record<string, string> = { BTCUSDT: 'BTC', ETHUSDT: 'ETH', SOLUSDT: 'SOL' };
   const jsonResult = (result: PromiseSettledResult<string>, array = false): any => {
     try {
-      const value = result.status === 'fulfilled' ? JSON.parse(result.value) : null;
+      const value = result.status === 'fulfilled' && result.value ? JSON.parse(result.value) : null;
       return array ? Array.isArray(value) ? value : [] : value && typeof value === 'object' && !Array.isArray(value) ? value : {};
     } catch { return array ? [] : {}; }
   };
   const historyMeta = (result: PromiseSettledResult<string>) => jsonResult(result);
   const binanceCandles = (result: PromiseSettledResult<string>) => {
-    if (result.status !== 'fulfilled') return [];
+    if (result.status !== 'fulfilled' || !result.value) return [];
     try {
       const payload = JSON.parse(result.value);
       const rows = Array.isArray(payload) ? payload : payload?.rows;
@@ -10244,7 +10235,7 @@ async function fetchEditorialCryptoData(only?: readonly number[], previous?: Dai
     };
   };
   const hyperliquidHistory = () => {
-    if (hypeHistoryResult.status !== 'fulfilled') return [];
+    if (hypeHistoryResult.status !== 'fulfilled' || !hypeHistoryResult.value) return [];
     try {
       const prices = (JSON.parse(hypeHistoryResult.value) as { prices?: unknown }).prices;
       return Array.isArray(prices) ? prices.flatMap((row) => {
@@ -10273,25 +10264,38 @@ async function fetchEditorialCryptoData(only?: readonly number[], previous?: Dai
     }] : [];
   });
   const hyperliquidPayload = jsonResult(hyperliquidResult);
-  const hyperliquidPrice = finiteNumber(hyperliquidPayload?.hyperliquid?.usd);
+  const hyperliquidPrice = finiteNumber(hyperliquidPayload.price);
   crypto.push({
     symbol: 'HYPE', name: 'Hyperliquid', price: hyperliquidPrice,
     display: editorialAssetDisplay('HYPE', hyperliquidPrice),
-    changePercent: finiteNumber(hyperliquidPayload?.hyperliquid?.usd_24h_change),
+    changePercent: finiteNumber(hyperliquidPayload.changePercent),
     marketState: hyperliquidPrice === null ? 'UNAVAILABLE' : '24H',
-    sourceUrl: 'https://www.coingecko.com/en/coins/hyperliquid',
+    source: hyperliquidPayload.source,
+    updatedAt: hyperliquidPayload.updatedAt,
+    status: hyperliquidPrice === null ? undefined : 'live',
+    sourceUrl: hyperliquidPayload.sourceUrl || 'https://www.coingecko.com/en/coins/hyperliquid',
     history: histories.HYPE || [],
   });
   for (const [symbol, history] of Object.entries(histories)) {
     if (history?.length && !crypto.some(q => q.symbol === symbol)) crypto.push({ symbol, name: names[`${symbol}USDT`] || symbol,
       price: null, changePercent: null, marketState: 'UNAVAILABLE', history });
   }
+  for (const [symbol, result] of [['BTC', btcHistoryResult], ['ETH', ethHistoryResult], ['SOL', solHistoryResult]] as const) {
+    const meta = historyMeta(result);
+    const quote = crypto.find(item => item.symbol === symbol);
+    if (quote && meta.cached && Number.isFinite(meta.fetchedAt)) quote.historyCachedAt = new Date(meta.fetchedAt).toISOString();
+  }
   if (previous) {
     for (const old of previous.crypto) {
       const index = crypto.findIndex(item => item.symbol === old.symbol);
       const incoming = index >= 0 ? crypto[index] : undefined;
-      const merged = { ...old, ...(incoming?.price != null && (!Number.isFinite(old.price ?? NaN) || !(Number(old.price) > 0)) ? incoming : {}),
-        history: hasBriefCryptoHistory(old.history) ? old.history : histories[old.symbol]?.length ? histories[old.symbol] : old.history || [] };
+      const freshSpot = incoming && old.status === 'cached' && incoming.status === 'live'
+        && Date.parse(incoming.updatedAt || '') >= Date.parse(old.updatedAt || '');
+      const useSpot = incoming && Number(incoming.price) > 0 && (!(Number(old.price) > 0) || freshSpot);
+      const useHistory = incoming?.history?.length && (old.historyCachedAt || !hasBriefCryptoHistory(old.history));
+      const merged = { ...old, ...(useSpot ? incoming : {}),
+        history: useHistory ? incoming.history : old.history || [],
+        historyCachedAt: useHistory ? incoming.historyCachedAt : old.historyCachedAt };
       if (index >= 0) crypto[index] = merged; else crypto.push(merged);
     }
   }
@@ -10539,7 +10543,7 @@ async function buildDailyBriefSnapshot(window: { date: string; slot: DailyBriefS
   // Publish available sources together even if an optional upstream stops responding.
   const collect = <T>(work: Promise<T>) => withinBriefDeadline(work, 22_000);
   const [vixResult, cryptoFearResult, stockFearResult, coinMetricsFallbackResult, cryptoResult, glassnodeResult, cycleResult, newsResult, calendarResult, day1Result, day1MetricsResult, yahooResult] = await Promise.allSettled([
-    collect(readYahooMacroQuote('^VIX', '1mo', fetchBriefText)), collect(fetchEditorialCryptoFearGreed()), collect(fetchEditorialStockFearGreed()), collect(fetchCoinMetricsEditorialFallback()),
+    collect(readBriefYahooQuote('^VIX', '1mo')), collect(fetchEditorialCryptoFearGreed()), collect(fetchEditorialStockFearGreed()), collect(fetchCoinMetricsEditorialFallback()),
     collect(fetchEditorialCryptoData()), collect(fetchGlassnodeEditorialMetrics()), collect(getCachedBitcoinCycleHistory()), collect(getNewsFeed()),
     collect(loadGlobalCalendarSection()), collect(fetchDay1DailyBrief()), collect(fetchDay1BtcMetrics()), collect(fetchEditorialYahooData()),
   ]);
@@ -10547,6 +10551,7 @@ async function buildDailyBriefSnapshot(window: { date: string; slot: DailyBriefS
   const rejected = (label: string, result: PromiseSettledResult<unknown>) => {
     if (result.status === 'rejected') errors.push(`${label}：${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
   };
+  rejected('VIX', vixResult);
   [['加密情绪', cryptoFearResult], ['美股情绪', stockFearResult], ['美股行情', yahooResult], ['加密行情', cryptoResult], ['Glassnode 链上指标', glassnodeResult], ['Coin Metrics 链上兜底', coinMetricsFallbackResult], ['BTC 历史', cycleResult], ['新闻兜底', newsResult], ['日历', calendarResult], ['Day1 Global 新闻与 AI 日报', day1Result], ['Day1 Global BTC 指标', day1MetricsResult]].forEach(([label, result]) => rejected(label as string, result as PromiseSettledResult<unknown>));
 
   const cryptoFear = cryptoFearResult.status === 'fulfilled' ? cryptoFearResult.value : { metric: unavailableEditorialMetric('加密 F&G', 'Alternative.me', 'https://alternative.me/crypto/fear-and-greed-index/', '接口暂时不可用'), history: [] };
@@ -10633,16 +10638,6 @@ async function buildDailyBriefSnapshot(window: { date: string; slot: DailyBriefS
   const events = calendarPayload.calendar.map((event) => ({ id: event.id, date: event.date, time: event.time, title: event.title, source: event.source, url: event.url }));
   const markets = [...yahoo.indices, ...cryptoData.crypto].map((item) => compactMarket(item, item.symbol.toLowerCase()));
   const macro = [compactMarket({ id: 'vix', name: 'VIX 波动率', symbol: 'VIX', price: vix.value, change: vix.change, sourceUrl: vix.sourceUrl })];
-  const fallback = summarizeRules(markets, macro, news, []);
-  fallback.headline = `${stockFear.metric.value === null ? '美股情绪待更新' : `美股情绪${stockFear.metric.label || '中性'}（${stockFear.metric.display}）`}；${cryptoFear.metric.value === null ? '加密情绪待更新' : `加密情绪${cryptoFear.metric.label || '中性'}（${cryptoFear.metric.display}）`}。VIX ${vix.display}，BTC 信号覆盖度 ${signals.coverage}%，请先确认价格与事件是否相互印证。`;
-  fallback.highlights = [
-    `标普500 ${yahoo.indices.find((item) => item.symbol === 'GSPC')?.changePercent?.toFixed(2) ?? '—'}%，VIX ${vix.display}。`,
-    `BTC ${latestBtc === null ? '暂无数据' : `$${new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(latestBtc)}`}，资金费率 ${cryptoData.fundingRate.display}。`,
-    `链上指标可用度 ${[chain.mvrvZScore, chain.lthSupplyRatio, chain.sopr, chain.lthSopr, chain.puellMultiple].filter((item) => item.value !== null).length}/5。`,
-  ];
-  fallback.watchlist = events.map((event) => `${event.date.slice(5).replace('-', '/')} ${event.title}`);
-  // The existing model summary cache enriches this edition after publication.
-  const summary = fallback;
   const issue = Math.max(1, Math.floor((Date.parse(`${window.date}T00:00:00Z`) - Date.parse('2026-01-01T00:00:00Z')) / 86_400_000) + 1);
   const yahooGroup = (group: 'defensive' | 'technology' | 'crypto') => yahoo.assetQuotes
     .filter((item) => item.group === group)
@@ -10665,7 +10660,7 @@ async function buildDailyBriefSnapshot(window: { date: string; slot: DailyBriefS
     { id: 'crypto', label: '加密', eyebrow: 'CRYPTO NETWORK', description: '数字资产与加密高敏感度权益标的', items: [...cryptoCards, ...yahooGroup('crypto')] },
   ];
   const editorial: DailyBriefEditorialSnapshot = {
-    generatedAt, issue,
+    generatedAt, issue, btcReferencePrice: btcPoints.at(-1)?.value ?? null,
     derivativeInputs: cryptoData.derivativeInputs,
     sentiment: { cryptoFearGreed: cryptoFear.metric, stockFearGreed: stockFear.metric, vix, mvrvZScore: chain.mvrvZScore, lthSupplyRatio: chain.lthSupplyRatio, sopr: chain.sopr, stockComponents: stockFear.components, cryptoHistory: cryptoFear.history },
     signals: { ...signals, methodology: '由 HTML 指定的 8 项同名指标等权归一化；至少 4 项可用时计算，覆盖度同步展示。' },
@@ -10687,16 +10682,17 @@ async function buildDailyBriefSnapshot(window: { date: string; slot: DailyBriefS
     { id: 'day1-global', label: 'Day1 Global · 编辑新闻与 AI 日报', ok: Boolean(day1), detail: day1 ? '当前新闻主源；保留其编辑排序与 AI 摘要。' : '不可用时自动回退至 SparkFlow 新闻聚合。', fetchedAt: day1?.fetchedAt || generatedAt },
     { id: 'news-feed', label: 'SparkFlow · 新闻聚合兜底', ok: !day1 && fallbackNews.length > 0, detail: day1 ? 'Day1 Global 已作为新闻主源。' : 'Day1 Global 暂时不可用，正在展示聚合新闻。', fetchedAt: generatedAt },
   ];
+  const summary = briefRules(markets, macro, news, editorial);
   return { version: 18, date: window.date, slot: window.slot, generatedAt, updatedAt: generatedAt, summaryMode: 'rules', summary, markets, macro, news, portfolio: { connected: false, positions: [], detail: '每日策略不读取 IBKR 持仓。' }, sources, errors, editorial, day1 };
 }
 
-const dailyBriefService = createDailyBriefService({ stateDir: sparkflowStateDir, generate: buildDailyBriefSnapshot,
+const dailyBriefService = createDailyBriefService({ stateDir: sparkflowStateDir, generate: buildDailyBriefSnapshot, reconcile: reconcileBrief,
   onSnapshot: async snapshot => {
     const config = await getStoredAiRequestBody();
     if (config.apiKey.trim() && config.model.trim()) await dailyBriefAiSummaryCache.get(snapshot, config);
   },
   repairTasks: () => createDailyBriefRepairTasks({
-    yahoo: (symbol, range) => readYahooMacroQuote(symbol, range, fetchBriefText),
+    yahoo: readBriefYahooQuote,
     yahooConfigs: [
       ...editorialStockConfigs.map(([symbol, name]) => ({ symbol, name, displaySymbol: symbol, kind: 'stock' as const })),
       ...editorialIndexConfigs.map(([symbol, name]) => ({ symbol, name, displaySymbol: symbol.replace(/^\^/, ''), kind: 'index' as const })),
@@ -12556,8 +12552,6 @@ function allWeatherApiPlugin() {
       void nasdaqPe.refresh();
       const peTimer = setInterval(() => { void nasdaqPe.refresh(); }, 12 * 3600_000);
       peTimer.unref();
-      server.httpServer?.once('close', () => clearInterval(peTimer));
-      server.httpServer?.once('close', () => regionalEconomy.stop());
 
       const preloadEnvironment = { ...loadEnv(server.config.mode, rootDir, 'SPARKFLOW_'), ...process.env };
       const publicCache = preloadEnvironment.SPARKFLOW_PUBLIC_CACHE === '0' ? undefined : createPublicDataCache({
@@ -12578,25 +12572,20 @@ function allWeatherApiPlugin() {
       });
       const servePublicData = publicCache ? createPublicDataHandler(publicCache) : undefined;
       publicCache?.start(250);
-      server.httpServer?.once('close', () => publicCache?.stop());
       const pagePreloadCache = createPagePreloadCache({
         store: createPublicSnapshotStore(path.join(sparkflowStateDir, 'page-preload-cache'), 8 * 1024 * 1024),
         load: key => withPublicSourceRefresh(() => loadPagePreloadResource(key)),
       });
       pagePreloadCache.start();
-      server.httpServer?.once('close', () => pagePreloadCache.stop());
       const newsPageCache = createNewsPageCache({
         subscriptions: () => newsSubscriptions.list(), load: getNewsFeed,
         store: createPublicSnapshotStore(path.join(sparkflowStateDir, 'news-page-cache'), 8 * 1024 * 1024),
         version: NEWS_RANKING_VERSION,
       });
       const stopNewsPreload = newsPageCache.start();
-      server.httpServer?.once('close', stopNewsPreload);
       const stopDailyBriefScheduler = dailyBriefService.schedule((error) => {
         console.error('[daily-brief] scheduled generation failed:', error);
       });
-      server.httpServer?.once('close', stopDailyBriefScheduler);
-      server.httpServer?.once('close', () => { void briefDirect.destroy(); void briefProxy?.destroy(); });
       // Warm the slow consensus page without delaying the first dashboard response.
       void getPpiMarketContext(false).catch(() => undefined);
       void getNonfarmMarketContext(false).catch(() => undefined);
@@ -12606,7 +12595,19 @@ function allWeatherApiPlugin() {
       void getRiskRadarTimeline().catch(() => undefined);
       const riskTimelineTimer = setInterval(() => { void getRiskRadarTimeline(true).catch(() => undefined); }, 60 * 60_000);
       riskTimelineTimer.unref();
-      server.httpServer?.once('close', () => clearInterval(riskTimelineTimer));
+      // One lifecycle owner for this plugin's timers and HTTP connection pools.
+      server.httpServer?.once('close', () => {
+        clearInterval(peTimer);
+        clearInterval(riskTimelineTimer);
+        regionalEconomy.stop();
+        publicCache?.stop();
+        pagePreloadCache.stop();
+        stopNewsPreload();
+        stopDailyBriefScheduler();
+        for (const agent of [briefDirect, briefProxy, macroDirectAgent, macroProxyAgent, foreignProxyAgent]) {
+          if (agent) void agent.destroy().catch(() => console.warn('[sparkflow] HTTP pool cleanup failed'));
+        }
+      });
       server.middlewares.use(async (req, res, next) => {
         try {
           const url = new URL(req.url || '/', 'http://127.0.0.1');
@@ -12847,8 +12848,20 @@ function allWeatherApiPlugin() {
 
           if (url.pathname === '/api/risk-radar/timeline') {
             const force = url.searchParams.get('refresh') === '1';
-            const timeline = await getRiskRadarTimeline(force);
-            res.setHeader('Cache-Control', force ? 'no-store' : 'public, max-age=300, s-maxage=3600, stale-while-revalidate=604800');
+            const preview = req.headers.prefer === 'respond-async' && !force;
+            const known = req.headers['x-sparkflow-archive'];
+            const timeline = await getRiskRadarTimeline(force, preview).catch(() => null);
+            if (!timeline) {
+              res.setHeader('Cache-Control', 'no-store');
+              const recovery = riskTimelineRecovery(typeof known === 'string' ? known : undefined);
+              if (preview && recovery.refreshing && recovery.archive) {
+                sendJson(res, 202, { recovery });
+              } else {
+                sendJson(res, 503, { error: 'request_failed', detail: '风险历史数据暂未就绪', recovery });
+              }
+              return;
+            }
+            res.setHeader('Cache-Control', force || timeline.cache?.refreshing || timeline.cache?.error ? 'no-store' : 'public, max-age=300, s-maxage=3600, stale-while-revalidate=604800');
             res.setHeader('X-SparkFlow-Refresh-Mode', force ? 'forced' : timeline.cache?.refreshing ? 'stale-while-revalidate' : 'scheduled-cache');
             sendJson(res, 200, timeline);
             return;

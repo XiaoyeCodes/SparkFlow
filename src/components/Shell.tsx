@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useLocation } from 'react-router-dom';
+import { prepareLinkedPage } from '../lib/routeModules';
 import { PillNav } from './PillNav';
 import { UserMenu } from './UserMenu';
 import { primaryNavigation } from '../data/navigation';
@@ -78,7 +79,8 @@ export function Shell({ children }: { children: ReactNode }) {
   useEffect(() => clearTouchNavigationTimer, [clearTouchNavigationTimer]);
 
   return (
-    <div className={`min-h-screen bg-black text-ink ${autoHideNavigation ? 'market-auto-hide-shell' : ''}`}>
+    <div onPointerOver={prepareLinkedPage} onFocus={prepareLinkedPage} onTouchStart={prepareLinkedPage}
+      className={`min-h-screen bg-black text-ink ${autoHideNavigation ? 'market-auto-hide-shell' : ''}`}>
       {autoHideNavigation ? (
         <button
           type="button"

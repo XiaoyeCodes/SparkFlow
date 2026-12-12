@@ -23,16 +23,25 @@
   min-height: 100vh;
   padding: var(--nav-height) 0 50px;
   background-color: var(--ed-bg);
+  isolation: isolate;
+  color: var(--ed-text);
+  font-family: var(--ed-sans);
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: auto;
+}
+
+/* Keep the grid anchored to the viewport without repainting the article on scroll. */
+.daily-brief-editorial::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
   background-image:
     linear-gradient(rgba(76, 142, 130, 0.042) 1px, transparent 1px),
     linear-gradient(90deg, rgba(76, 142, 130, 0.042) 1px, transparent 1px),
     radial-gradient(ellipse at 58% 8%, rgba(65, 138, 126, 0.07), transparent 48%);
   background-size: 56px 56px, 56px 56px, auto;
-  background-attachment: fixed;
-  color: var(--ed-text);
-  font-family: var(--ed-sans);
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: auto;
 }
 
 .daily-brief-editorial,

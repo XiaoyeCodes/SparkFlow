@@ -1,3 +1,4 @@
+import { alternateRoute } from './alternateRoute.ts';
 import type { SnapshotStore } from './publicDataCache.ts';
 
 export type BriefCryptoSymbol = 'BTC' | 'ETH' | 'SOL';
@@ -11,14 +12,14 @@ const origins = ['https://api.binance.com', 'https://data-api.binance.vision'] a
 // These resources have their own bounded cache and flights. They never enqueue
 // work in the macro/news pools or change the application's global proxy route.
 export function createDailyBriefCryptoMarket(options: {
-  request: (url: string, route: 'direct' | 'proxy', timeoutMs: number) => Promise<string>;
+  request: (url: string, route: 'direct' | 'proxy', timeoutMs: number, signal?: AbortSignal) => Promise<string>;
+  hasProxy?: boolean;
   store?: SnapshotStore;
   now?: () => number;
 }) {
   const now = options.now ?? Date.now;
   const cache = new Map<string, Stored>();
   const pending = new Map<string, Promise<Payload>>();
-  const restored = new Set<string>();
   const retryAt = new Map<string, number>();
 
   function candles(input: unknown): number[][] {
@@ -47,7 +48,14 @@ export function createDailyBriefCryptoMarket(options: {
       || !['Binance', 'OKX'].includes(value.provider) || !Number.isFinite(value.fetchedAt)
       || value.fetchedAt > now() || !Array.isArray(value.rows)) return false;
     try {
-      if (key.startsWith('candles:')) candles(value.rows);
+      if (key.startsWith('candles:')) {
+        const symbol = key.slice('candles:'.length);
+        const url = new URL(value.sourceUrl);
+        if (value.provider === 'OKX'
+          ? url.hostname !== 'www.okx.com' || url.searchParams.get('instId') !== symbol + '-USDT' || url.searchParams.get('bar') !== '1Dutc'
+          : !origins.some(origin => origin === url.origin) || url.searchParams.get('symbol') !== symbol + 'USDT' || url.searchParams.get('interval') !== '1d') return false;
+        candles(value.rows);
+      }
       else if (value.rows.length !== 1 || !(number(value.rows[0]?.lastPrice) > 0)
         || value.rows[0]?.symbol !== key.slice(5) + 'USDT'
         || !Number.isFinite(number(value.rows[0]?.priceChangePercent))
@@ -58,22 +66,28 @@ export function createDailyBriefCryptoMarket(options: {
     } catch { return false; }
   }
 
+  async function restore(key: string, maxAge: number) {
+    const text = await options.store?.read(key).catch(() => null);
+    if (!text) return;
+    try {
+      const entry = JSON.parse(text);
+      if (valid(key, entry) && now() - entry.fetchedAt <= maxAge) return entry;
+    } catch { /* Never serve a damaged snapshot. */ }
+  }
+
   async function read(key: string, ttl: number, maxAge: number, load: () => Promise<Payload>): Promise<Payload> {
     const active = pending.get(key);
     if (active) return active;
     const flight = (async () => {
-      if (!restored.has(key)) {
-        restored.add(key);
-        const text = await options.store?.read(key).catch(() => null);
-        if (text) {
-          try { const entry = JSON.parse(text); if (valid(key, entry) && now() - entry.fetchedAt <= maxAge) cache.set(key, entry); } catch { /* discard invalid disk data */ }
-        }
+      const usable = (row?: Stored): row is Stored => valid(key, row) && now() - row.fetchedAt <= maxAge;
+      let previous = cache.get(key);
+      if (!usable(previous)) {
+        previous = await restore(key, maxAge);
+        if (previous) cache.set(key, previous);
       }
-      const previous = cache.get(key);
-      const usable = previous && valid(key, previous) && now() - previous.fetchedAt <= maxAge;
-      if (usable && now() - previous.fetchedAt < ttl) return previous;
+      if (previous && now() - previous.fetchedAt < ttl) return previous;
       if ((retryAt.get(key) ?? 0) > now()) {
-        if (usable) return { ...previous, cached: true };
+        if (usable(previous)) return { ...previous, cached: true };
         throw new Error('来源正在等待独立重试');
       }
       try {
@@ -81,11 +95,20 @@ export function createDailyBriefCryptoMarket(options: {
         if (!valid(key, result)) throw new Error('加密行情校验失败');
         cache.set(key, result);
         retryAt.delete(key);
-        await options.store?.write(key, JSON.stringify(result)).catch(() => undefined);
+        await options.store?.write(key, JSON.stringify(result)).catch(() => {
+          console.warn('[daily-brief] crypto snapshot persistence failed', key);
+        });
         return result;
       } catch (error) {
         retryAt.set(key, now() + 30_000);
-        if (usable) return { ...previous, cached: true };
+        // A quote can expire during failover. Recheck the provider clock as well.
+        // A transient disk miss or another writer must not poison this process
+        // for the rest of the edition. Re-read only on failure without usable RAM.
+        if (!usable(previous)) previous = await restore(key, maxAge);
+        if (previous) {
+          cache.set(key, previous);
+          return { ...previous, cached: true };
+        }
         throw error;
       }
     })();
@@ -95,11 +118,17 @@ export function createDailyBriefCryptoMarket(options: {
 
   async function fallback<T>(paths: string[], parse: (value: any, url: string) => T): Promise<T> {
     let last: unknown;
+    // Keep the exchange order. Each host gets at most two routes and
+    // 3.5 s including the stagger, inside the edition's 16 s deadline.
     for (const url of paths) {
-      for (const route of ['direct', 'proxy'] as const) {
-        try { return parse(JSON.parse(await options.request(url, route, 2_000)), url); }
-        catch (error) { last = error; }
-      }
+      const attempt = async (route: 'direct' | 'proxy', signal?: AbortSignal) => {
+        const body = await options.request(url, route, 3_000, signal);
+        return parse(JSON.parse(body), url);
+      };
+      try {
+        if (options.hasProxy === false) return await attempt('direct');
+        return await alternateRoute(signal => attempt('proxy', signal), signal => attempt('direct', signal), 500);
+      } catch (error) { last = error; }
     }
     throw last instanceof Error ? last : new Error('加密行情来源暂不可用');
   }

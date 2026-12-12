@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { ndxMonthlySource, peSources, peWindow, type PeHistory, type PeRange, type PeTicker } from '../lib/forwardPe';
 import { peekPublicData, publicDataFetch } from '../lib/publicDataClient';
+import { usePlotAfterPaint } from '../lib/usePlotAfterPaint';
 import './ForwardPeCard.css';
 
 const PePlot = lazy(() => import('./ForwardPePlot'));
@@ -12,6 +13,7 @@ export function ForwardPeCard({ ticker, refresh, years, onRangeChange }: {
   const url = '/api/risk-radar/forward-pe?ticker=' + ticker;
   const source = peSources[ticker];
   const [data, setData] = useState(() => peekPublicData<PeHistory>(url));
+  const ready = usePlotAfterPaint(Boolean(data));
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -28,7 +30,17 @@ export function ForwardPeCard({ ticker, refresh, years, onRangeChange }: {
         if (!res.ok) throw new Error('暂时无法读取估值');
         const next: PeHistory = await res.json();
         if (next.ticker !== ticker || !next.consensus?.length || !next.reports?.length) throw new Error('估值记录不完整');
-        if (!controller.signal.aborted) { setData(next); setFailed(false); }
+        if (!controller.signal.aborted) {
+          setData(previous => {
+            if (!previous || previous.ticker !== next.ticker
+              || previous.consensus.length !== next.consensus.length || previous.reports.length !== next.reports.length
+              || previous.consensus.some((p, i) => p.date !== next.consensus[i].date || p.value !== next.consensus[i].value)
+              || previous.reports.some((p, i) => p.date !== next.reports[i].date || p.value !== next.reports[i].value || p.url !== next.reports[i].url)) return next;
+            // Advance timestamps and warnings even when the plotted data is identical.
+            return { ...next, consensus: previous.consensus, reports: previous.reports };
+          });
+          setFailed(false);
+        }
         if (next._publicCache?.state !== 'stale') delay = 3600_000;
       } catch {
         if (!controller.signal.aborted) {
@@ -42,9 +54,12 @@ export function ForwardPeCard({ ticker, refresh, years, onRangeChange }: {
     }
     void load();
     document.addEventListener('visibilitychange', load);
-    return () => { controller.abort(); clearTimeout(timer); document.removeEventListener('visibilitychange', load); };
+    window.addEventListener('online', load);
+    return () => { controller.abort(); clearTimeout(timer); document.removeEventListener('visibilitychange', load); window.removeEventListener('online', load); };
   }, [url, ticker, refresh, attempt]);
-  const view = useMemo(() => data?.ticker === ticker && data.reports?.length ? peWindow(data, years) : undefined, [data, ticker, years]);
+  const { ticker: loaded, consensus, reports } = data || {};
+  const view = useMemo(() => loaded === ticker && reports?.length && consensus
+    ? peWindow({ ticker, consensus, reports }, years) : undefined, [loaded, consensus, reports, ticker, years]);
   const stats = view?.stats;
   const stale = view && Date.now() - Date.parse(view.latest.date) > 35 * 86400_000;
   return <section id="forward-pe" className="etf-gravity forward-pe" aria-labelledby="forward-pe-title" aria-busy={!data && !failed}>
@@ -59,7 +74,7 @@ export function ForwardPeCard({ ticker, refresh, years, onRangeChange }: {
         <div><dt>历史参考分位（约）</dt><dd>{stats ? stats.percentile.toFixed(1) + '%' : '—'}</dd></div>
         <div><dt>历史中位数</dt><dd>{multiple(stats?.median)}</dd></div>
         <div><dt>中间 50% 区间</dt><dd>{stats ? stats.q1.toFixed(1) + '–' + stats.q3.toFixed(1) + '×' : '—'}</dd></div></dl>
-      <Suspense fallback={<div className="etf-gravity-empty">正在绘制估值曲线…</div>}><PePlot view={view} /></Suspense>
+      <div style={{ minHeight: 300 }}>{ready && <Suspense fallback={<div className="etf-gravity-empty">正在绘制估值曲线…</div>}><PePlot view={view} /></Suspense>}</div>
       <div className="pe-legend"><span><i/>前瞻市盈率</span><span><i className="pe-median"/>历史中位数</span><span><i className="pe-band"/>中间 50% 区间</span>
         {view.monthlyReference.length > 0 && <span className="pe-monthly-reference"><i/>月度补录</span>}</div>
       {view.monthlyReference.length > 0 && <p className="pe-coverage">

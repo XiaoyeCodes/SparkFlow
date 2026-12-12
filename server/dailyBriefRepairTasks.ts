@@ -33,7 +33,7 @@ type CryptoData = Pick<Editorial, 'crypto' | 'btcTechnical' | 'futuresLongShort'
   & Pick<Editorial['onchain'], 'fundingRate' | 'openInterest' | 'dominance'>;
 type Metric = Editorial['sentiment']['vix'];
 export type BriefRepairLoaders = {
-  yahoo: (symbol: string, range: string) => Promise<{ price: number; changePercent: number; change: number; sourceUrl: string; history: NonNullable<Quote['history']> }>;
+  yahoo: (symbol: string, range: string) => Promise<{ price: number; changePercent: number; change: number; sourceUrl: string; updatedAt?: string; history: NonNullable<Quote['history']> }>;
   yahooConfigs: Array<{ symbol: string; displaySymbol: string; name: string; kind: 'stock' | 'index' | 'asset'; macro?: boolean }>;
   crypto: (only: readonly number[], previous: Editorial) => Promise<CryptoData>;
   cryptoFear: () => Promise<{ metric: Metric; history: Editorial['sentiment']['cryptoHistory'] }>;
@@ -53,7 +53,7 @@ const quoteIn = (e: Editorial, symbol: string) => e.crypto.find(item => item.sym
 export function createDailyBriefRepairTasks(loaders: BriefRepairLoaders): DailyBriefRepairTask[] {
   const tasks: DailyBriefRepairTask[] = [];
   const add = <T>(id: string, label: string, needed: (e: Editorial) => boolean, load: (e: Editorial) => Promise<T>,
-    apply: (e: Editorial, value: T, draft: DailyBriefSnapshot) => void, blocked?: () => string | undefined, lane?: 'crypto-spot') => {
+    apply: (e: Editorial, value: T, draft: DailyBriefSnapshot) => void, blocked?: () => string | undefined, lane?: DailyBriefRepairTask['lane']) => {
     tasks.push({ id, label, needed: s => Boolean(s.editorial && needed(s.editorial)), blocked, lane,
       load: async s => { const value = await load(s.editorial!); return draft => apply(draft.editorial!, value, draft); } });
   };
@@ -68,7 +68,7 @@ export function createDailyBriefRepairTasks(loaders: BriefRepairLoaders): DailyB
       || ((!config.macro || e.assetGroups.some(g => g.items.some(q => q.symbol === config.displaySymbol))) && !target(e)?.history?.length), () => loaders.yahoo(config.symbol, '3mo'), (e, quote, draft) => {
       if (missing(quote.price)) throw new Error('报价缺失');
       const value: Quote = { symbol: config.displaySymbol, name: config.name, price: quote.price,
-        changePercent: quote.changePercent, history: quote.history.slice(-63), sourceUrl: quote.sourceUrl,
+        changePercent: quote.changePercent, history: quote.history.slice(-63), sourceUrl: quote.sourceUrl, updatedAt: quote.updatedAt,
         marketState: 'DELAYED', display: config.displaySymbol === 'US10Y' ? `${quote.price.toFixed(3)}%` : `$${quote.price.toLocaleString('en-US', { maximumFractionDigits: 2 })}` };
       if (config.kind === 'stock') e.stocks = fillBriefGaps(e.stocks, [value]);
       if (config.kind === 'index') e.indices = fillBriefGaps(e.indices, [value]);
@@ -78,7 +78,7 @@ export function createDailyBriefRepairTasks(loaders: BriefRepairLoaders): DailyB
       if (config.macro || e.macroAssets.some(item => item.symbol === value.symbol)) e.macroAssets = fillBriefGaps(e.macroAssets, [value]);
       if (config.kind === 'index') draft.markets = fillBriefGaps(draft.markets, [{ id: value.symbol.toLowerCase(), name: value.name,
         symbol: value.symbol, value: value.price, display: value.display || String(value.price), changePercent: value.changePercent, sourceUrl: value.sourceUrl }]);
-    });
+    }, undefined, 'yahoo');
   }
   add('vix', 'VIX', e => missing(e.sentiment.vix.value), () => loaders.yahoo('^VIX', '1mo'), (e, q, draft) => {
     if (missing(q.price)) throw new Error('VIX缺失');
@@ -92,7 +92,7 @@ export function createDailyBriefRepairTasks(loaders: BriefRepairLoaders): DailyB
     loaders.stockFear, (e, v) => { e.sentiment.stockFearGreed = fillBriefGaps(e.sentiment.stockFearGreed, v.metric); e.sentiment.stockComponents = fillBriefGaps(e.sentiment.stockComponents, v.components); });
 
   const cryptoParts: Array<[number, string, (e: Editorial) => boolean]> = [
-    [0, 'BTC/ETH/SOL现价', e => ['BTC', 'ETH', 'SOL'].some(s => !(Number(quoteIn(e, s)?.price) > 0) || missing(quoteIn(e, s)?.price))],
+    [0, 'BTC/ETH/SOL现价', e => ['BTC', 'ETH', 'SOL'].some(s => !(Number(quoteIn(e, s)?.price) > 0) || quoteIn(e, s)?.status === 'cached')],
     [1, '资金费率及标记价格', e => missing(e.onchain.fundingRate.value) || (missing(e.onchain.openInterest.value) && missing(e.derivativeInputs?.markPrice))],
     [2, '持仓量', e => missing(e.onchain.openInterest.value) && missing(e.derivativeInputs?.contracts)],
     [3, 'BTC账户多空比', e => missing(e.futuresLongShort?.longAccount) || missing(e.futuresLongShort?.shortAccount) || missing(e.futuresLongShort?.longShortRatio)],
@@ -100,35 +100,56 @@ export function createDailyBriefRepairTasks(loaders: BriefRepairLoaders): DailyB
     [5, 'BTC大户持仓比', e => missing(e.derivativesSentiment?.topTraderLong)],
     [6, 'BTC持仓变化', e => missing(e.derivativesSentiment?.oiChange5m)],
     [7, 'BTC市值占比', e => missing(e.onchain.dominance.value)],
-    [8, 'HYPE现价', e => missing(quoteIn(e, 'HYPE')?.price)],
+    [8, 'HYPE现价', e => !(Number(quoteIn(e, 'HYPE')?.price) > 0)],
     [9, 'Binance清算数据', e => missing(e.binanceLiquidations?.totalUsd) || missing(e.binanceLiquidations?.longUsd) || missing(e.binanceLiquidations?.shortUsd)],
-    [10, 'BTC历史及关键区间', e => !hasBriefCryptoHistory(quoteIn(e, 'BTC')?.history) || !hasBriefBtcTechnical(e.btcTechnical)],
-    [11, 'ETH历史', e => !hasBriefCryptoHistory(quoteIn(e, 'ETH')?.history)],
-    [12, 'SOL历史', e => !hasBriefCryptoHistory(quoteIn(e, 'SOL')?.history)],
-    [13, 'HYPE历史', e => !quoteIn(e, 'HYPE')?.history?.length],
+    [10, 'BTC历史及关键区间', e => Boolean(quoteIn(e, 'BTC')?.historyCachedAt) || !hasBriefCryptoHistory(quoteIn(e, 'BTC')?.history) || !hasBriefBtcTechnical(e.btcTechnical)],
+    [11, 'ETH历史', e => Boolean(quoteIn(e, 'ETH')?.historyCachedAt) || !hasBriefCryptoHistory(quoteIn(e, 'ETH')?.history)],
+    [12, 'SOL历史', e => Boolean(quoteIn(e, 'SOL')?.historyCachedAt) || !hasBriefCryptoHistory(quoteIn(e, 'SOL')?.history)],
+    [13, 'HYPE历史', e => (quoteIn(e, 'HYPE')?.history?.length ?? 0) < 2],
   ];
   for (const [part, label, needed] of cryptoParts) add(`crypto:${part}`, label, needed,
     e => loaders.crypto([part], e), (e, value, draft) => {
-      e.crypto = fillBriefGaps(e.crypto, value.crypto);
+      // A cached fallback is usable for display, but does not complete a
+      // refresh. Never replace a live observation with an older parallel task.
       for (const incoming of value.crypto) {
-        if (!['BTC', 'ETH', 'SOL'].includes(incoming.symbol)) continue;
-        const quote = e.crypto.find(q => q.symbol === incoming.symbol);
-        if (quote && (missing(quote.price) || !(Number(quote.price) > 0)) && !missing(incoming.price) && Number(incoming.price) > 0) Object.assign(quote, { ...structuredClone(incoming), history: quote.history });
-        if (quote && !hasBriefCryptoHistory(quote.history) && hasBriefCryptoHistory(incoming.history)) quote.history = structuredClone(incoming.history);
+        const symbol = incoming.symbol;
+        const current = quoteIn(e, symbol);
+        const liveUpgrade = part === 0 && current?.status === 'cached' && incoming.status === 'live'
+          && Date.parse(incoming.updatedAt || '') >= Date.parse(current.updatedAt || '');
+        const spot = Number(incoming.price) > 0 && (!(Number(current?.price) > 0) || liveUpgrade);
+        const valid = symbol === 'HYPE' ? (incoming.history?.length ?? 0) > 1 : hasBriefCryptoHistory(incoming.history);
+        const refreshHistory = valid && (!current?.history || current.history.length < 2
+          || (symbol !== 'HYPE' && !hasBriefCryptoHistory(current.history))
+          || (current.historyCachedAt && !incoming.historyCachedAt && part >= 10 && part <= 12
+            && incoming.history!.at(-1)!.time >= current.history.at(-1)!.time));
+        if (!spot && !refreshHistory) continue;
+        const quote: Quote = { ...(spot || !current ? incoming : current),
+          history: refreshHistory ? incoming.history : current?.history,
+          historyCachedAt: refreshHistory ? incoming.historyCachedAt : current?.historyCachedAt };
+        if (current) Object.assign(current, quote);
+        else e.crypto.push(quote);
+        const card = e.assetGroups.find(group => group.id === 'crypto')?.items.find(item => item.symbol === symbol);
+        if (card) {
+          if (spot && (!(Number(card.price) > 0) || (liveUpgrade && card.status === 'cached'))) {
+            Object.assign(card, { ...quote, history: card.history, historyCachedAt: card.historyCachedAt });
+          }
+          if (refreshHistory && ((card.history?.length ?? 0) < 2 || card.historyCachedAt
+            || (symbol !== 'HYPE' && !hasBriefCryptoHistory(card.history)))) {
+            card.history = quote.history;
+            card.historyCachedAt = quote.historyCachedAt;
+          }
+        }
+        const market = draft.markets.find(item => item.symbol === symbol);
+        if (spot && market && (liveUpgrade || !(Number(market.value) > 0))) Object.assign(market, {
+          value: quote.price, display: quote.display || String(quote.price), changePercent: quote.changePercent,
+          sourceUrl: quote.sourceUrl, updatedAt: quote.updatedAt, status: quote.status,
+        });
       }
       draft.markets = fillBriefGaps(draft.markets, e.crypto.map(q => ({ id: q.symbol.toLowerCase(), name: q.name, symbol: q.symbol,
-        value: q.price, display: q.display || String(q.price ?? '—'), changePercent: q.changePercent, sourceUrl: q.sourceUrl })));
-      for (const group of e.assetGroups) if (group.id === 'crypto') {
-        group.items = fillBriefGaps(group.items, value.crypto);
-        for (const quote of group.items) {
-          const incoming = e.crypto.find(item => item.symbol === quote.symbol);
-          if (incoming && (missing(quote.price) || !(Number(quote.price) > 0)) && !missing(incoming.price) && Number(incoming.price) > 0) Object.assign(quote, { ...structuredClone(incoming), history: quote.history });
-          if (incoming && !hasBriefCryptoHistory(quote.history) && hasBriefCryptoHistory(incoming.history)) quote.history = structuredClone(incoming.history);
-        }
-      }
+        value: q.price, display: q.display || String(q.price ?? '—'), changePercent: q.changePercent, sourceUrl: q.sourceUrl, updatedAt: q.updatedAt, status: q.status })));
       e.onchain = fillBriefGaps(e.onchain, { ...e.onchain, fundingRate: value.fundingRate, openInterest: value.openInterest, dominance: value.dominance });
       e.derivativeInputs = fillBriefGaps(e.derivativeInputs, value.derivativeInputs);
-      if (!hasBriefBtcTechnical(e.btcTechnical) && hasBriefBtcTechnical(value.btcTechnical)) e.btcTechnical = structuredClone(value.btcTechnical);
+      if ((!hasBriefBtcTechnical(e.btcTechnical) || (part === 10 && !quoteIn(e, 'BTC')?.historyCachedAt)) && hasBriefBtcTechnical(value.btcTechnical)) e.btcTechnical = structuredClone(value.btcTechnical);
       e.futuresLongShort = fillBriefGaps(e.futuresLongShort, value.futuresLongShort);
       e.derivativesSentiment = fillBriefGaps(e.derivativesSentiment, value.derivativesSentiment);
       e.binanceLiquidations = fillBriefGaps(e.binanceLiquidations, value.binanceLiquidations);

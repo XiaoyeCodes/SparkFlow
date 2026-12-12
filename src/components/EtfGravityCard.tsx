@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import { ArrowUpRight, RefreshCw } from 'lucide-react';
 import type { GravityHistory, GravitySymbol } from '../lib/etfGravity';
 import { peekPublicData, publicDataFetch } from '../lib/publicDataClient';
+import { usePlotAfterPaint } from '../lib/usePlotAfterPaint';
 import './EtfGravityCard.css';
 
 const GravityPlot = lazy(() => import('./EtfGravityPlot'));
@@ -12,9 +13,20 @@ const references = {
 const money = (value: number) => `$${value.toFixed(2)}`;
 const percent = (value: number) => `${value >= 0 ? '+' : ''}${value.toFixed(2)}%`;
 
+function unchangedHistory(previous: GravityHistory, next: GravityHistory) {
+  return previous.symbol === next.symbol && previous.validUntil === next.validUntil
+    && previous.points.length === next.points.length && previous.points.every((point, index) => {
+      const other = next.points[index];
+      return point.date === other.date && point.close === other.close && point.twap === other.twap
+        && point.vwap === other.vwap && point.score === other.score
+        && point.level === other.level && point.premium === other.premium;
+    });
+}
+
 export function EtfGravityCard({ symbol, refresh }: { symbol: GravitySymbol; refresh: number }) {
   const url = `/api/risk-radar/gravity?ticker=${symbol}`;
   const [history, setHistory] = useState(() => peekPublicData<GravityHistory>(url));
+  const ready = usePlotAfterPaint(Boolean(history));
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -32,7 +44,8 @@ export function EtfGravityCard({ symbol, refresh }: { symbol: GravitySymbol; ref
         const data: GravityHistory = await response.json();
         if (data.symbol !== symbol || !data.points?.length || !(Date.parse(data.validUntil) > Date.now())) throw new Error('行情已过期');
         if (!controller.signal.aborted) {
-          setHistory(data);
+          setHistory(previous => previous && unchangedHistory(previous, data)
+            && previous._publicCache?.state === data._publicCache?.state ? previous : data);
           setFailed(false);
           if (data._publicCache?.state !== 'stale') next = Math.min(3600_000, Date.parse(data.validUntil) - Date.now());
         }
@@ -48,7 +61,8 @@ export function EtfGravityCard({ symbol, refresh }: { symbol: GravitySymbol; ref
     };
     void load();
     document.addEventListener('visibilitychange', load);
-    return () => { controller.abort(); clearTimeout(timer); document.removeEventListener('visibilitychange', load); };
+    window.addEventListener('online', load);
+    return () => { controller.abort(); clearTimeout(timer); document.removeEventListener('visibilitychange', load); window.removeEventListener('online', load); };
   }, [url, symbol, attempt, refresh]);
 
   const last = history?.points[history.points.length - 1];
@@ -76,7 +90,9 @@ export function EtfGravityCard({ symbol, refresh }: { symbol: GravitySymbol; ref
       <dl className="etf-gravity-metrics">{metrics.map(metric => <div key={metric.label} className={'accent' in metric ? 'is-vwap' : undefined}>
         <dt>{metric.label}</dt><dd className={metric.tone}>{metric.value}</dd>
       </div>)}</dl>
-      <Suspense fallback={<div className="etf-gravity-empty">正在绘制价格走势…</div>}><GravityPlot history={history} /></Suspense>
+      <div className="etf-gravity-slot" style={{ '--plot-height': spy ? '560px' : '550px' } as React.CSSProperties}>
+        {ready && <Suspense fallback={<div className="etf-gravity-empty">正在绘制价格走势…</div>}><GravityPlot history={history} /></Suspense>}
+      </div>
     </> : <div className="etf-gravity-empty" role="status">{failed ? '暂时无法读取历史行情' : '正在读取上市以来的日线…'}
       {failed && <button type="button" onClick={() => setAttempt(value => value + 1)}><RefreshCw size={13}/> 重试</button>}</div>}
     <footer className="etf-gravity-foot">

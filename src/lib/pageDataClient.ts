@@ -118,7 +118,7 @@ export function pageDataFetch(input: string, init: RequestInit = {}): Promise<Re
   const forced = init.cache === 'reload' || input.includes('refresh=1');
   if (forced) invalidatePageData(input);
   const cached = entries.get(policy.key);
-  if (cached && cached.until > Date.now()) return Promise.resolve(new Response(cached.body, { headers: { 'Content-Type': 'application/json' } }));
+  if (init.cache !== 'no-cache' && cached && cached.until > Date.now()) return Promise.resolve(new Response(cached.body, { headers: { 'Content-Type': 'application/json' } }));
   let active = pending.get(policy.key);
   if (!active) {
     const controller = new AbortController();

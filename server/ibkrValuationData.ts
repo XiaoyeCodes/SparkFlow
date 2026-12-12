@@ -1,3 +1,4 @@
+import { alternateRoute } from './alternateRoute.ts';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
@@ -74,21 +75,20 @@ function datedSeries(key: SeriesKey, points: Point[], note: string, maxAgeDays: 
 }
 
 async function fetchText(url: string, timeoutMs = 6000) {
-  // Matches the project's established local proxy, then tries a bounded direct
-  // connection. URLs are fixed source URLs, never supplied by the browser.
-  const routes = new URL(url).hostname === 'fred.stlouisfed.org' ? [undefined, proxy] : [proxy, undefined];
-  for (const dispatcher of routes) {
-    try {
-      const response = await upstreamFetch(url, { dispatcher, signal: AbortSignal.timeout(timeoutMs),
-        headers: { 'User-Agent': 'Mozilla/5.0 SparkFlow/1.0', Accept: 'text/html,application/json,text/csv,*/*',
-          ...(url.includes('dataviz.cnn.io') ? { Referer: SOURCES.fearGreed[1], Origin: 'https://www.cnn.com' } : {}) } });
-      if (!response.ok) { await response.body?.cancel(); throw new Error(`HTTP_${response.status}`); }
-      const value = await response.text();
-      if (value.length > 2_000_000) throw new Error('RESPONSE_TOO_LARGE');
-      return value;
-    } catch { /* Try the other configured route. */ }
-  }
-  throw new Error('SOURCE_UNAVAILABLE');
+  const read = async (dispatcher: Agent | ProxyAgent | undefined, signal?: AbortSignal) => {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const response = await upstreamFetch(url, { dispatcher, signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      headers: { 'User-Agent': 'Mozilla/5.0 SparkFlow/1.0', Accept: 'text/html,application/json,text/csv,*/*',
+        ...(url.includes('dataviz.cnn.io') ? { Referer: SOURCES.fearGreed[1], Origin: 'https://www.cnn.com' } : {}) } });
+    if (!response.ok) { await response.body?.cancel(); throw new Error(`HTTP_${response.status}`); }
+    const value = await response.text();
+    if (value.length > 2_000_000) throw new Error('RESPONSE_TOO_LARGE');
+    return value;
+  };
+  if (!proxyUrl) return read(undefined);
+  const directFirst = new URL(url).hostname === 'fred.stlouisfed.org';
+  return alternateRoute(signal => read(directFirst ? undefined : proxy, signal),
+    signal => read(directFirst ? proxy : undefined, signal), 1200);
 }
 
 export function parseMultplPe(html: string): Point[] {
@@ -314,9 +314,22 @@ async function loadCached(key: SeriesKey, ttl: number, loader: () => Promise<Val
   try {
     const value = await valuationDeadline(loader(), 32_000);
     if (value.current === null) throw new Error('EMPTY_SOURCE');
+    if (value.status === 'stale') return value;
     slowCache.set(key, { at: Date.now(), value }); await saveSeries(key, value); return value;
   } catch {
     const previous = entry?.value || await readSavedSeries(key);
+    // A failed transport does not change the original date of a monthly
+    // observation. Use only a previously validated observation still inside
+    // the model's CAPE window. Never write it back with a new timestamp.
+    if (key === 'cape' && previous?.status === 'snapshot' && previous.sourceUrl === SOURCES.cape[1]
+      && previous.current !== null && Number.isFinite(previous.current) && previous.current > 0
+      && previous.points.at(-1)?.value === previous.current && previous.points.at(-1)?.date === previous.asOf) {
+      const age = Date.now() - Date.parse(previous.asOf || '');
+      if (age >= 0 && age <= 45 * DAY) {
+        const retrievalWarning = `CAPE 来源更新失败，使用 ${previous.asOf} 的月度缓存。`;
+        return { ...previous, retrievalWarning, note: previous.note + '；' + retrievalWarning };
+      }
+    }
     return previous ? { ...previous, status: 'stale' as const, note: previous.note + '；本次源站不可用，显示缓存' }
       : missing(key, `${key === 'forwardYield' ? '一致预期估值来源' : '公开数据源'}暂不可用；未使用样例数据`);
   }
@@ -443,9 +456,9 @@ export function loadValuationInputs({ force = false }: { force?: boolean } = {})
   flight = (async () => {
     const [indices, pe, qqqPe, forwardYield, treasury10y, fearGreed, marketCap, gdp, cape, treasury2y] = await Promise.all([
       boundedIndices(),
-      loadCached('pe', 3600_000, async () => datedSeries('pe', parseSpyPe(await fetchText(SOURCES.pe[1])), etfPeNote('SPY'), 7)),
+      loadCached('pe', 3600_000, async () => datedSeries('pe', parseSpyPe(await fetchText(SOURCES.pe[1], 10_000)), etfPeNote('SPY'), 7)),
       loadCached('qqqPe', 3600_000, async () => {
-        const points = parseQqqPe(await fetchText(SOURCES.qqqPe[1]));
+        const points = parseQqqPe(await fetchText(SOURCES.qqqPe[1], 10_000));
         if (!points.length) throw new Error('QQQ_PE_UNAVAILABLE');
         return datedSeries('qqqPe', points, etfPeNote('QQQ'), 7);
       }),

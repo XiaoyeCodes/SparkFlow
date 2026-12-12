@@ -67,6 +67,8 @@ for (const accountState of ['pending', 'failed'] as const) {
     try {
       await page.goto(`${origin}/ibkr`);
       const nav = page.getByRole('navigation', { name: '账户工作台导航' });
+      await expect(nav.getByRole('button', { name: 'AI 分析', exact: true })).toBeVisible();
+      await expect(nav.getByRole('button', { name: '大盘估值', exact: true })).toBeVisible();
       const labels = await nav.getByRole('button').allTextContents();
       expect(labels.indexOf('大盘估值')).toBeGreaterThan(labels.indexOf('AI 分析'));
       await nav.getByRole('button', { name: '大盘估值', exact: true }).click();

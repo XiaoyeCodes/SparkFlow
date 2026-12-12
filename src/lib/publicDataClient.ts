@@ -1,13 +1,14 @@
 import { resolvePublicDataPolicy, isUsablePublicPayload, validatePublicResource } from './publicDataPolicy.ts';
 
 type CacheMeta = { state: string; storedAt?: string; refreshAt?: string; expiresAt?: string };
-type ClientEntry = { body: string; headers: [string, string][]; until: number; expiresAt: number; bytes: number };
+type ClientEntry = { meta?: CacheMeta; body: string; headers: [string, string][]; until: number; expiresAt: number; bytes: number };
 type Notice = { key: string; state: string; storedAt?: string; expiresAt?: string; observedAt: number };
 const entries = new Map<string, ClientEntry>();
 const pending = new Map<string, Promise<Response>>();
 const notices = new Map<string, Notice>();
 const listeners = new Set<() => void>();
 let noticeVersion = 0;
+let generation = 0;
 let bytes = 0;
 const MAX_BYTES = 16 * 1024 * 1024;
 const MAX_ENTRIES = 100;
@@ -60,14 +61,14 @@ export function rememberPreparedPublicData(url: string, data: unknown): boolean 
   if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return false;
   // Do not let a delayed bootstrap replace a newer response already received.
   const existing = lookup(policy.key, true);
-  const previousMeta = existing && (JSON.parse(existing.body)._publicCache as CacheMeta | undefined);
+  const previousMeta = existing?.meta;
   if (previousMeta?.storedAt && Date.parse(previousMeta.storedAt) > Date.parse(meta.storedAt || '')) return false;
   const body = JSON.stringify(data);
   const size = body.length * 2;
   if (size > 2 * 1024 * 1024) return false;
   remove(policy.key);
   while (entries.size && (entries.size >= MAX_ENTRIES || bytes + size > MAX_BYTES)) remove(entries.keys().next().value!);
-  entries.set(policy.key, { body, headers: [['content-type', 'application/json']], bytes: size, expiresAt,
+  entries.set(policy.key, { meta, body, headers: [['content-type', 'application/json']], bytes: size, expiresAt,
     until: Math.min(Date.now() + policy.clientMs, expiresAt, Date.parse(meta.refreshAt || '') || Date.now()) });
   bytes += size;
   notify(policy.key, meta);
@@ -100,18 +101,27 @@ export function publicDataFetch(input: string, init: RequestInit = {}): Promise<
   if (cached) return independentWait(Promise.resolve(new Response(cached.body, { headers: cached.headers })), init.signal);
   const previous = lookup(policy.key, true);
   if (previous && previous.until <= Date.now()) {
-    const meta = JSON.parse(previous.body)._publicCache as CacheMeta | undefined;
+    const meta = previous.meta;
     if (meta) notify(policy.key, { ...meta, state: 'stale' });
   }
   let request = pending.get(policy.key);
   if (!request) {
+    const startedIn = generation;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 60_000);
     request = (async () => {
       try {
         const response = await fetch(policy.key, { ...init, signal: controller.signal, cache: 'no-store' });
         const data = await response.clone().json().catch(() => null);
+        if (generation !== startedIn) return response;
         const meta: CacheMeta | undefined = data?._publicCache;
+        // A bootstrap can complete while the individual resource is in flight.
+        // Keep both the caller and the cache on the newer server observation.
+        const newer = lookup(policy.key, true);
+        if (response.ok && newer?.meta?.storedAt && meta?.storedAt
+          && Date.parse(newer.meta.storedAt) > Date.parse(meta.storedAt)) {
+          return new Response(newer.body, { headers: newer.headers });
+        }
         if (meta) notify(policy.key, meta);
         else if (!response.ok) notify(policy.key, { state: 'unavailable' });
         else if (notices.has(policy.key)) { notices.delete(policy.key); noticeVersion++; listeners.forEach(listener => listener()); }
@@ -128,16 +138,19 @@ export function publicDataFetch(input: string, init: RequestInit = {}): Promise<
           if ((until > Date.now() || policy.realtime) && size <= 2 * 1024 * 1024 && hardExpiry > Date.now()) {
             remove(policy.key);
             while (entries.size && (entries.size >= MAX_ENTRIES || bytes + size > MAX_BYTES)) remove(entries.keys().next().value!);
-            entries.set(policy.key, { body, headers: [...response.headers.entries()], until,
+            entries.set(policy.key, { meta, body, headers: [...response.headers.entries()], until,
               expiresAt: Math.min(hardExpiry, sourceExpiry, Date.now() + policy.maxAgeMs), bytes: size });
             bytes += size;
           }
         }
         return response;
       } catch (error) {
-        notify(policy.key, { state: 'unavailable' });
+        if (generation === startedIn) notify(policy.key, { state: 'unavailable' });
         throw error;
-      } finally { clearTimeout(timer); pending.delete(policy.key); }
+      } finally {
+        clearTimeout(timer);
+        if (generation === startedIn) pending.delete(policy.key);
+      }
     })();
     pending.set(policy.key, request);
   }
@@ -145,5 +158,6 @@ export function publicDataFetch(input: string, init: RequestInit = {}): Promise<
 }
 
 export function clearPublicDataMemory() {
+  generation++; pending.clear();
   entries.clear(); bytes = 0; notices.clear(); noticeVersion++; listeners.forEach(listener => listener());
 }

@@ -6,11 +6,11 @@ export type DailyBriefRepairTask = {
   label: string;
   needed: (snapshot: DailyBriefSnapshot) => boolean;
   blocked?: (snapshot: DailyBriefSnapshot) => string | undefined;
-  lane?: 'crypto-spot';
+  lane?: 'crypto-spot' | 'yahoo';
   load: (snapshot: DailyBriefSnapshot) => Promise<(draft: DailyBriefSnapshot) => void>;
 };
 
-/** Preserve two standard workers; crypto spot/history have one independent recovery worker. */
+/** Independent, bounded workers so slow spot quotes cannot block candle recovery. */
 export async function runDailyBriefRepairs(options: {
   tasks: DailyBriefRepairTask[];
   get: () => DailyBriefSnapshot;
@@ -34,7 +34,11 @@ export async function runDailyBriefRepairs(options: {
         let error = blocked;
         if (!blocked) {
           try { patch = await withinBriefDeadline(task.load(structuredClone(current)), 40_000); }
-          catch { error = '数据源请求失败，稍后自动重试'; }
+          catch (reason) {
+            const timedOut = reason instanceof Error && (reason.name === 'TimeoutError' || reason.message.includes('超时'));
+            error = timedOut ? '数据源请求超时，稍后自动重试' : '数据源请求失败，稍后自动重试';
+            console.warn('[daily-brief] source failed', task.id, timedOut ? 'timeout' : reason instanceof Error ? reason.name : 'unknown');
+          }
         }
         await options.commit(draft => {
           if (!task.needed(draft)) return;
@@ -51,12 +55,17 @@ export async function runDailyBriefRepairs(options: {
             checkedAt: new Date(now()).toISOString(),
             ...(incomplete ? { nextRetryAt: new Date(now() + delay).toISOString(), detail: error || '来源尚未提供完整数据，稍后自动重试' } : {}),
           } };
-        }).catch(() => undefined); // Keep other jobs isolated when persistence fails.
+        }).catch((reason: NodeJS.ErrnoException) => {
+          // Keep unrelated sources running but make failed persistence diagnosable.
+          console.warn('[daily-brief] could not persist repair', task.id, reason?.code || reason?.name, reason?.syscall || '');
+        });
       }
     }));
   }
   await Promise.all([
-    pool(options.tasks.filter(task => task.lane !== 'crypto-spot'), 2),
-    pool(options.tasks.filter(task => task.lane === 'crypto-spot'), 1),
+    pool(options.tasks.filter(task => !task.lane), 2),
+    // A full equity outage used to put sentiment and futures behind 30+ quotes.
+    pool(options.tasks.filter(task => task.lane === 'yahoo'), 3),
+    pool(options.tasks.filter(task => task.lane === 'crypto-spot'), 2),
   ]);
 }

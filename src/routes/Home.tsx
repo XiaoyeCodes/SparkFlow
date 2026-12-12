@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom';
 import { EarthScene } from '../components/EarthScene';
 import { PageTransition } from '../components/PageTransition';
 import { primaryNavigation } from '../data/navigation';
+import { initialEntryIsHome } from '../lib/routeModules';
 import './Home.css';
 
 const gatewayIcons: Record<string, LucideIcon> = {
@@ -16,7 +17,6 @@ const gatewayIcons: Record<string, LucideIcon> = {
   '/trader': ChartPie
 };
 
-const initialEntryIsHome = typeof window !== 'undefined' && window.location.pathname === '/';
 let hasPositionedInitialHome = false;
 
 export function Home() {

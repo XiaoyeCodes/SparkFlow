@@ -123,6 +123,25 @@ try {
   assert.equal(partial.cache.stale, true);
   now += 60_001; validMarket = true;
   assert.notEqual((await marketService.refreshIfDue()).snapshot.generatedAt, good.snapshot.generatedAt);
+  let issue = 0;
+  const multi = createDailyBriefService({ stateDir: path.join(root, 'delayed'), now: () => new Date(now),
+    generate: async window => {
+      const result = snapshot(window, ++issue);
+      const quote = { symbol: 'QQQ', price: issue === 1 ? 100 : null, sourceUrl: 'https://finance.yahoo.com/quote/QQQ',
+        marketState: issue === 1 ? 'DELAYED' : 'UNAVAILABLE' };
+      result.editorial.assetGroups = [{ id: 'technology', items: [quote] }];
+      result.editorial.sentiment.vix.value = 22;
+      return result;
+    } });
+  const firstIssue = await multi.getForPage();
+  now += 3600_000;
+  const newIssue = await multi.refreshIfDue();
+  assert.equal(newIssue.previousQuotes.generatedAt, firstIssue.snapshot.generatedAt);
+  assert.equal(newIssue.previousQuotes.items[0].price, 100);
+  assert.equal(newIssue.snapshot.editorial.assetGroups[0].items[0].price, null, 'references cannot become new observations');
+  assert.equal((await multi.latest()).previousQuotes, undefined, 'references stay outside AI input and disk snapshots');
+  now += 3600_000;
+  assert.equal((await multi.refreshIfDue()).previousQuotes, undefined, 'previous references are never rolled forward');
   console.log('Hourly briefing: background generation, immediate stale reads, coalescing, disk recovery, hourly/midnight updates, model prewarm and backoff passed.');
 } finally {
   const cleanupTarget = path.resolve(root);

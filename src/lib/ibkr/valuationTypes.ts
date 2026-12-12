@@ -6,6 +6,7 @@ export type ValuationStatus = 'live' | 'delayed' | 'frozen' | 'close' | 'snapsho
 
 export interface ValuationPoint { date: string; value: number }
 export interface ValuationSeries {
+  retrievalWarning?: string;
   points: ValuationPoint[];
   current: number | null;
   asOf: string | null;
@@ -61,6 +62,7 @@ export interface ValuationRules {
   methodology: string[];
 }
 export interface ValuationSnapshot {
+  retrievalWarning?: string;
   current: number | null;
   asOf: string | null;
   status: ValuationStatus;
@@ -96,4 +98,22 @@ export interface ValuationDashboard {
   rules: ValuationRules;
   /** Raw input values, timestamps and rules required for deterministic replay. */
   audit: { inputs: ValuationInputs; lookbackYears: ValuationLookback; rules: ValuationRules; contributions: ValuationContribution[] };
+}
+
+export const VALUATION_MAX_AGE_DAYS: Record<ValuationSeriesId | 'erp', number> = {
+  spx: 7, ndx: 7, vix: 7, pe: 7, qqqPe: 7, forwardYield: 45, treasury10y: 7, fearGreed: 7, erp: 7,
+  marketCap: 270, gdp: 270, cape: 45, treasury2y: 7,
+};
+
+// A persisted snapshot was eligible when it was created. A later reader must
+// also check the original observation dates against the same model windows.
+export function currentRiskContext(view: Pick<ValuationDashboard, 'riskRadar' | 'treasury' | 'sentiment'>, now = Date.now()) {
+  const usable = (item: ValuationSnapshot | undefined, id: ValuationSeriesId) => {
+    const asOf = Date.parse(item?.asOf || '');
+    return item?.eligible && item.status !== 'missing' && item.status !== 'stale' && Number.isFinite(item.current)
+      && asOf <= now && now - asOf <= VALUATION_MAX_AGE_DAYS[id] * 86_400_000;
+  };
+  return usable(view.riskRadar?.marketCap, 'marketCap') && usable(view.riskRadar?.gdp, 'gdp')
+    && usable(view.riskRadar?.cape, 'cape') && usable(view.riskRadar?.treasury2y, 'treasury2y')
+    && usable(view.treasury, 'treasury10y') && usable(view.sentiment, 'fearGreed');
 }

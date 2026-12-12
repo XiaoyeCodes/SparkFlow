@@ -151,6 +151,7 @@ export type DailyBriefAssetGroup = {
 };
 
 export type DailyBriefEditorialSnapshot = {
+  btcReferencePrice?: number | null;
   derivativeInputs?: { markPrice: number | null; contracts: number | null };
   generatedAt: string;
   issue: number;
@@ -257,6 +258,7 @@ export type DailyBriefUpstreamQuote = {
   sourceUrl?: string;
   updatedAt?: string;
   status?: 'live' | 'cached';
+  historyCachedAt?: string;
   source?: string;
   history?: DailyBriefChartPoint[];
 };
@@ -312,6 +314,8 @@ export type DailyBriefArchivePreview = {
 };
 
 export type DailyBriefResponse = {
+  // Display-only references. They never enter snapshot calculations or AI input.
+  previousQuotes?: { generatedAt: string; items: DailyBriefUpstreamQuote[] };
   _pageCache?: import('./pageDataTypes').PageCacheMeta;
   snapshot: DailyBriefSnapshot;
   cache: {

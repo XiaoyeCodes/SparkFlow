@@ -1,3 +1,4 @@
+import { VALUATION_MAX_AGE_DAYS as MAX_AGE } from '../src/lib/ibkr/valuationTypes.ts';
 import type {
   ValuationContribution, ValuationCoverage, ValuationDashboard, ValuationInputs,
   ValuationLookback, ValuationMetric, ValuationMetricId, ValuationPoint,
@@ -8,10 +9,6 @@ const DAY = 86_400_000;
 const YEAR = 365.2425 * DAY;
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 const INDEX_IDS = new Set(['spx', 'ndx', 'vix']);
-const MAX_AGE: Record<ValuationSeriesId | 'erp', number> = {
-  spx: 7, ndx: 7, vix: 7, pe: 7, qqqPe: 7, forwardYield: 45, treasury10y: 7, fearGreed: 7, erp: 7,
-  marketCap: 270, gdp: 270, cape: 45, treasury2y: 7,
-};
 const LABELS: Record<ValuationMetricId, string> = {
   vix: 'VIX 恐慌指数', spx: '标普 500 · 趋势偏离', ndx: '纳斯达克 100 · 趋势偏离',
   pe: '标普500 市盈率（SPY）', qqqPe: '纳指100 市盈率（QQQ）', forwardYield: '前瞻盈利收益率', erp: '股权风险溢价（ERP）',
@@ -201,6 +198,7 @@ function metric(series: ValuationSeries, id: ValuationMetricId, now: number, sta
 function snapshot(series: ValuationSeries, id: ValuationSeriesId, now: number): ValuationSnapshot {
   const reason = freshness(series, id, now);
   return { current: validLevel(id, series.current) ? series.current : null, asOf: series.asOf,
+    ...(series.retrievalWarning ? { retrievalWarning: series.retrievalWarning } : {}),
     status: reason ? series.status === 'missing' ? 'missing' : 'stale' : series.status,
     source: series.source, sourceUrl: series.sourceUrl, note: [series.note, reason].filter(Boolean).join('；'), eligible: !reason };
 }

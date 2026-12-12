@@ -1,4 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Noto+Serif+SC:wght@500;600;700&display=swap');
 
 :root {
   --macro-bg: #020708;
@@ -585,50 +584,94 @@ a.macro-next-event:hover { border-color: rgba(255, 184, 77, .42); background: li
   aspect-ratio: auto;
   margin: 0 12px;
 }
-.macro-holo { position: absolute; inset: 0; cursor: grab; }
+.macro-holo { position: absolute; inset: 0; cursor: grab; touch-action: none; }
 .macro-holo:active { cursor: grabbing; }
 .macro-holo canvas { display: block; width: 100%; height: 100%; }
-.macro-holo-label {
+.macro-marker-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+.macro-marker {
   position: absolute;
   top: 0;
   left: 0;
-  z-index: 12;
+  width: 0;
+  height: 0;
+  visibility: hidden;
+}
+.macro-marker-hit {
+  position: absolute;
+  z-index: 2;
+  left: 0;
+  top: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.macro-marker-leader {
+  position: absolute;
+  top: 0;
+  left: -.5px;
+  width: 1px;
+  height: 1px;
+  transform-origin: 50% 0;
+  background: linear-gradient(to bottom, rgba(137, 229, 245, .84), rgba(137, 229, 245, .42));
+  pointer-events: none;
+}
+.macro-marker-labels {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: max-content;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.macro-marker-label {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
-  transform: translate3d(0, 0, 0) translateX(-50%);
-  padding: 2px 3px;
+  padding: 3px 4px;
   border: 0;
+  border-radius: 4px;
   background: transparent;
   color: var(--macro-text);
-  box-shadow: none;
   font-size: 10px;
   font-weight: 700;
   line-height: 1.15;
   text-shadow: 0 1px 2px #02070c, 0 0 6px #02070c, 0 0 10px #02070c;
   white-space: nowrap;
   cursor: pointer;
-  transition: transform 90ms linear;
-  will-change: transform;
+  pointer-events: auto;
 }
-.macro-holo-label:hover, .macro-holo-label.active { color: #fff; filter: brightness(1.2); }
-.macro-holo-label .macro-holo-leader {
-  position: absolute;
-  left: 50%;
-  bottom: 100%;
-  width: 1px;
-  min-height: 9px;
-  background: linear-gradient(to top, rgba(105, 226, 255, 0.72), rgba(105, 226, 255, 0.08));
-  transform: translateX(-50%);
-  transition: height 90ms linear;
-  pointer-events: none;
+.macro-marker-label b { font: 700 10px Consolas, monospace; }
+.macro-map-cluster-labels button { gap: 6px; font-size: 9px; -webkit-font-smoothing: antialiased; }
+.macro-map-cluster-labels button b { font-size: 9px; }
+@container (width < 600px) {
+  .macro-map-cluster-labels button { flex-direction: column; gap: 1px; }
 }
-.macro-holo-label .macro-holo-leader { border-radius: 0; }
-.macro-holo-label b { font: 700 10px Consolas, monospace; }
+.macro-marker:hover .macro-marker-leader,
+.macro-marker:has(.macro-marker-label:focus-visible) .macro-marker-leader { background: #bcf6ff; }
+.macro-marker:hover .macro-marker-hit,
+.macro-marker:has(.macro-marker-label:focus-visible) .macro-marker-hit { box-shadow: inset 0 0 0 1px #b6f1fd, inset 0 0 7px #8beeff66; }
+.macro-marker-hit:hover ~ .macro-marker-labels button:first-child,
+.macro-marker-label:is(:hover, :focus-visible, .active) {
+  color: #fff;
+  background: rgba(4, 22, 31, .88);
+  box-shadow: inset 0 0 0 1px rgba(169, 233, 255, .44);
+}
 .macro-caption { position: absolute; z-index: 20; bottom: 4px; left: 50%; transform: translateX(-50%); margin: 0; color: var(--macro-muted); font-size: 8px; white-space: nowrap; }
 
 .macro-map {
+  container-type: inline-size;
   position: absolute;
   inset: 0;
   overflow: hidden;
@@ -662,11 +705,6 @@ a.macro-next-event:hover { border-color: rgba(255, 184, 77, .42); background: li
 }
 .macro-vector-countries path:nth-child(7n + 2),
 .macro-vector-countries path:nth-child(11n + 4) { fill: #14221f; }
-.macro-map-marker-cluster {
-  position: absolute;
-  z-index: 2;
-  transform: translateX(-50%);
-}
 .macro-map-shared-marker {
   position: absolute;
   left: 50%;
@@ -684,45 +722,6 @@ a.macro-next-event:hover { border-color: rgba(255, 184, 77, .42); background: li
 }
 .macro-map-shared-marker.live.up { box-shadow: 0 0 7px var(--macro-red); }
 .macro-map-shared-marker.live.down { box-shadow: 0 0 7px var(--macro-green); }
-.macro-map-cluster-labels {
-  position: absolute;
-  left: 50%;
-  top: 11px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  transform: translateX(-50%);
-}
-.macro-map-cluster-labels::before {
-  content: "";
-  position: absolute;
-  left: 50%;
-  bottom: 100%;
-  width: 1px;
-  height: 10px;
-  background: linear-gradient(to top, rgba(105, 226, 255, 0.72), rgba(105, 226, 255, 0.08));
-  transform: translateX(-50%);
-  pointer-events: none;
-}
-.macro-map-cluster-labels button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 3px;
-  border: 0;
-  background: transparent;
-  color: var(--macro-text);
-  font-size: 9px;
-  font-weight: 700;
-  line-height: 1.15;
-  text-shadow: 0 1px 2px #02070c, 0 0 6px #02070c, 0 0 10px #02070c;
-  white-space: nowrap;
-  cursor: pointer;
-  -webkit-font-smoothing: antialiased;
-}
-.macro-map-cluster-labels button:hover { color: #fff; filter: brightness(1.2); }
-.macro-map-cluster-labels button b { font: 700 9px Consolas, monospace; }
 .macro-map-controls {
   position: absolute;
   z-index: 8;
@@ -1366,7 +1365,7 @@ a.macro-next-event:hover { border-color: rgba(255, 184, 77, .42); background: li
 @media (prefers-reduced-motion: reduce) {
   .macro-clock-separator, .macro-live-badge > i, .macro-pulse-loader, .macro-index-track, .macro-news-track, .macro-risk-slide, .macro-vxn-bulb::after { animation: none; }
   .macro-fg-bulb > i, .macro-fg-sweep { animation: none; }
-  .macro-signal, .macro-region-pulse > div > i > em, .macro-vix-tube > i, .macro-vix-tube > em, .macro-holo-label, .macro-holo-leader { transition: none; }
+  .macro-signal, .macro-region-pulse > div > i > em, .macro-vix-tube > i, .macro-vix-tube > em { transition: none; }
   .macro-index-tape, .macro-news-window { overflow-x: auto; }
 }
 

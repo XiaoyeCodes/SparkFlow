@@ -1,5 +1,5 @@
 import { AlertTriangle, Bitcoin, Radio, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type {
   DailyBriefChartPoint,
   DailyBriefAiSummaryResponse,
@@ -112,15 +112,15 @@ function fearGreedChangeMetric(metric: DailyBriefEditorialMetric, sourceLabel: s
   };
 }
 
-function AssetCard({ quote, index }: { quote: DailyBriefUpstreamQuote; index: number }) {
+function AssetCard({ quote, index, prior }: { quote: DailyBriefUpstreamQuote; index: number; prior?: string }) {
   const displaySymbol = quote.symbol === "HYPE" ? "HYP" : quote.symbol;
-  const marketState = quote.status === 'cached' ? 'CACHE' : quote.marketState === "24H" ? "24H" : quote.marketState === "UNAVAILABLE" ? "OFFLINE" : "DELAYED";
+  const marketState = prior ? '上期' : quote.status === 'cached' ? 'CACHE' : quote.marketState === "24H" ? "24H" : quote.marketState === "UNAVAILABLE" ? "OFFLINE" : "DELAYED";
   return <a
     className={`editorial-asset-card ${changeClass(quote.changePercent)}`}
     href={quote.sourceUrl || "#"}
     target="_blank"
     rel="noreferrer"
-    title={[quote.source, quote.updatedAt ? `报价截至 ${shanghaiTime(quote.updatedAt)}` : '', quote.status === 'cached' ? '上次成功的缓存报价' : ''].filter(Boolean).join(' · ') || undefined}
+    title={[prior ? `本期暂缺，显示 ${shanghaiTime(prior)} 版的延迟行情` : '', quote.source, quote.updatedAt ? `报价截至 ${shanghaiTime(quote.updatedAt)}` : '', quote.status === 'cached' ? '上次成功的缓存报价' : '', quote.historyCachedAt ? '日线缓存于 ' + quote.historyCachedAt : ''].filter(Boolean).join(' · ') || undefined}
     style={{ "--asset-delay": `${index * 42}ms` } as CSSProperties}
   >
     <i className="editorial-asset-corner" />
@@ -132,12 +132,18 @@ function AssetCard({ quote, index }: { quote: DailyBriefUpstreamQuote; index: nu
   </a>;
 }
 
-function AssetGroupPanel({ group }: { group: DailyBriefAssetGroup }) {
+const AssetGroupPanel = memo(function AssetGroupPanel({ group, previous }: {
+  group: DailyBriefAssetGroup;
+  previous?: DailyBriefResponse['previousQuotes'];
+}) {
   return <section className={`editorial-asset-group is-${group.id}`}>
     <header><h3>{group.label}<span>{group.items.filter((item) => item.price !== null).length}/{group.items.length} ONLINE</span></h3></header>
-    <div className="editorial-asset-grid">{group.items.map((quote, index) => <AssetCard quote={quote} index={index} key={quote.symbol} />)}</div>
+    <div className="editorial-asset-grid">{group.items.map((quote, index) => {
+      const prior = quote.price === null && previous?.items.find(item => item.symbol === quote.symbol && item.sourceUrl === quote.sourceUrl);
+      return <AssetCard quote={prior || quote} prior={prior ? previous?.generatedAt : undefined} index={index} key={quote.symbol} />;
+    })}</div>
   </section>;
-}
+});
 
 function MiniQuoteChart({ quote }: { quote: DailyBriefUpstreamQuote }) {
   const points = (quote.history || []).filter((point) => Number.isFinite(point.value) && point.value > 0);
@@ -169,7 +175,7 @@ function MiniQuoteChart({ quote }: { quote: DailyBriefUpstreamQuote }) {
       <path d={path} fill="none" stroke={color} strokeWidth="1.6" strokeLinecap="round" />
       <circle cx={lastX} cy={lastY} r="4.5" fill={color} opacity=".2" /><circle cx={lastX} cy={lastY} r="2" fill={color} />
     </svg>
-    <small className={changeClass(change)}>{changeLabel(change, 1)} · 3M</small>
+    <small className={changeClass(change)}>{changeLabel(change, 1)} · 3M{quote.historyCachedAt ? ' 缓存' : ''}</small>
   </div>;
 }
 
@@ -303,13 +309,14 @@ function signalLabel(value: number | null, kind: "top" | "bottom") {
   return "未触发";
 }
 
+const EMPTY_GROUPS: DailyBriefAssetGroup[] = [];
+
 export function DailyBrief() {
   const [brief, setBrief] = useState<DailyBriefResponse | null>(() => peekPageData<DailyBriefResponse>('/api/daily-brief') ?? null);
-  const [loading, setLoading] = useState(() => !peekPageData('/api/daily-brief'));
+  const [loading, setLoading] = useState(!brief);
   const [error, setError] = useState("");
   const [archive, setArchive] = useState<DailyBriefArchivePreview | null>(null);
   const [modelSummary, setModelSummary] = useState<DailyBriefSummary | null>(null);
-  const [, setModelSummaryState] = useState<"idle" | "loading" | "ready" | "fallback">("idle");
   const [aiRefreshNonce, setAiRefreshNonce] = useState(0);
   const leftDockRef = useRef<HTMLElement>(null);
   const rightDockRef = useRef<HTMLElement>(null);
@@ -317,7 +324,7 @@ export function DailyBrief() {
   const [sideDockHeight, setSideDockHeight] = useState(0);
 
   const briefRequest = useRef<AbortController | null>(null);
-  const load = useCallback(async (refresh = false) => {
+  const load = useCallback(async (refresh = false, revalidate = false) => {
     briefRequest.current?.abort();
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort('brief-timeout'), 55_000);
@@ -332,14 +339,24 @@ export function DailyBrief() {
       invalidatePageData('/api/daily-brief/details?view=performance');
     }
     try {
-      const payload = refresh ? await requestJson<DailyBriefResponse>("/api/daily-brief/refresh", { method: "POST", signal: controller.signal }) : await requestJson<DailyBriefResponse>("/api/daily-brief", { signal: controller.signal });
+      const payload = refresh ? await requestJson<DailyBriefResponse>("/api/daily-brief/refresh", { method: "POST", signal: controller.signal }) : await requestJson<DailyBriefResponse>("/api/daily-brief", { signal: controller.signal, cache: revalidate ? "no-cache" : "default" });
       if (controller.signal.aborted) return;
       if (!isCurrentDailyBrief(payload.snapshot)) {
         throw new Error('最近24小时内的简报缓存尚未就绪，后台正在准备。');
       }
       if (refresh) rememberPageData('/api/daily-brief', payload);
-      setBrief(current => current && isCurrentDailyBrief(current.snapshot)
-        && compareBriefRevisions(current.snapshot, payload.snapshot) > 0 ? current : payload);
+      setBrief(current => {
+        if (!current || !isCurrentDailyBrief(current.snapshot)) return payload;
+        const order = compareBriefRevisions(current.snapshot, payload.snapshot);
+        if (order > 0) return current;
+        // A repair can share an edition timestamp with an earlier, incomplete
+        // response. Only reuse the chart inputs when their actual data matches.
+        if (order === 0 && !refresh && current.snapshot.editorial
+          && JSON.stringify(current.snapshot.editorial) === JSON.stringify(payload.snapshot.editorial)) {
+          return { ...payload, snapshot: { ...payload.snapshot, editorial: current.snapshot.editorial } };
+        }
+        return payload;
+      });
       if (refresh) setAiRefreshNonce((current) => current + 1);
     } catch (reason) {
       if (briefRequest.current !== controller) return;
@@ -356,19 +373,19 @@ export function DailyBrief() {
 
   useEffect(() => {
     void load();
-    const update = () => { if (document.visibilityState === 'visible' && !briefRequest.current) void load(); };
-    const timer = window.setInterval(update, 60_000);
-    document.addEventListener('visibilitychange', update);
-    return () => { briefRequest.current?.abort(); window.clearInterval(timer); document.removeEventListener('visibilitychange', update); };
+    // Re-arm even if the hourly refresh fails or still returns the old edition.
+    let timer: number;
+    const schedule = () => {
+      timer = window.setTimeout(() => {
+        schedule();
+        if (briefRequest.current) return;
+        invalidatePageData('/api/daily-brief');
+        void load(false, true);
+      }, Math.max(1, nextDailyBriefUpdateAt() - Date.now()));
+    };
+    schedule();
+    return () => { briefRequest.current?.abort(); window.clearTimeout(timer); };
   }, [load]);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      invalidatePageData('/api/daily-brief');
-      void load();
-    }, Math.max(1, nextDailyBriefUpdateAt() - Date.now()));
-    return () => window.clearTimeout(timer);
-  }, [brief?.snapshot.generatedAt, load]);
 
   const snapshot = brief?.snapshot;
   const awaitingEdition = !snapshot;
@@ -383,17 +400,24 @@ export function DailyBrief() {
   const data: DailyBriefEditorialSnapshot | undefined = snapshot?.editorial;
   const cryptoNeedsRepair = Boolean(data && (['BTC', 'ETH', 'SOL'].some(symbol => {
     const quote = data.crypto.find(item => item.symbol === symbol);
-    return !Number.isFinite(quote?.price ?? NaN) || !(Number(quote?.price) > 0) || !hasBriefCryptoHistory(quote?.history);
-  }) || !hasBriefBtcTechnical(data.btcTechnical)));
+    return quote?.status === 'cached' || quote?.historyCachedAt || !Number.isFinite(quote?.price ?? NaN) || !(Number(quote?.price) > 0) || !hasBriefCryptoHistory(quote?.history);
+  }) || !hasBriefBtcTechnical(data.btcTechnical) || !data.crypto.some(quote => quote.symbol === 'HYPE'
+    && Number(quote.price) > 0 && (quote.history?.length ?? 0) >= 2)));
   const needsEarlyRetry = awaitingEdition || cryptoNeedsRepair || brief?._pageCache?.state === 'stale'
-    || Boolean(data && (data.sentiment.vix.value == null || !data.sentiment.stockComponents.length || data.futuresLongShort?.longAccount == null));
+    || data?.assetGroups.some(group => group.items.some(item => !Number.isFinite(item.price ?? NaN) || (item.history?.length ?? 0) < 2))
+    || Boolean(data && (data.sentiment.vix.value == null || !data.sentiment.stockComponents.length || data.futuresLongShort?.longAccount == null || data.derivativesSentiment?.score == null));
   useEffect(() => {
     const recover = () => {
-      if (document.visibilityState === 'visible' && !briefRequest.current) void load();
+      if (document.visibilityState === 'visible' && !briefRequest.current) void load(false, true);
     };
-    const timer = needsEarlyRetry ? window.setInterval(recover, 15_000) : undefined;
+    const timer = window.setInterval(recover, needsEarlyRetry ? 15_000 : 60_000);
+    document.addEventListener('visibilitychange', recover);
     window.addEventListener('online', recover);
-    return () => { window.clearInterval(timer); window.removeEventListener('online', recover); };
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', recover);
+      window.removeEventListener('online', recover);
+    };
   }, [needsEarlyRetry, load]);
 
   useEffect(() => {
@@ -402,7 +426,6 @@ export function DailyBrief() {
     // Legacy localStorage summaries cannot establish which model produced them.
     const controller = new AbortController();
     setModelSummary(null);
-    setModelSummaryState("loading");
     void requestJson<DailyBriefAiSummaryResponse>("/api/daily-brief/ai-summary", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -415,10 +438,10 @@ export function DailyBrief() {
         throw new Error('AI 摘要与当前简报版次不一致');
       }
       setModelSummary(payload.summary);
-      setModelSummaryState("ready");
     }).catch(() => {
       if (controller.signal.aborted) return;
-      setModelSummaryState("fallback");
+      // The edition summary is already visible when model generation fails.
+      console.warn('[daily-brief] AI 摘要暂不可用，保留简报摘要');
     });
     return () => controller.abort();
   }, [snapshot?.date, snapshot?.slot, snapshot?.generatedAt, aiRefreshNonce]);
@@ -451,7 +474,10 @@ export function DailyBrief() {
   const aiLines = [["宏观", summary?.highlights[0]], ["加密", summary?.highlights[1]], ["链上", summary?.highlights[2]], ["策略", summary?.regime]].filter((item): item is string[] => Boolean(item[1]));
   const day1Analysis = snapshot?.day1?.analysis;
 
-  const assetGroups = data?.assetGroups || [];
+  const assetGroups = data?.assetGroups ?? EMPTY_GROUPS;
+  const previous = brief?.previousQuotes && Date.now() - Date.parse(brief.previousQuotes.generatedAt) < 2 * 3600_000
+    && Date.parse(brief.previousQuotes.generatedAt) < Date.parse(snapshot?.generatedAt || '')
+    ? brief.previousQuotes : undefined;
   const leftAssetGroups = assetGroups.filter((group) => group.id !== "crypto").sort((left, right) => (left.id === "technology" ? 0 : 1) - (right.id === "technology" ? 0 : 1));
   const rightAssetGroups = assetGroups.filter((group) => group.id === "crypto");
 
@@ -537,13 +563,14 @@ export function DailyBrief() {
 
   return <div className="daily-brief-editorial" style={{ "--editorial-side-dock-height": sideDockHeight ? `${sideDockHeight}px` : "auto" } as CSSProperties}>
     {assetGroups.length ? <>
-      <aside className="editorial-side-dock is-left" aria-label="市场数据左侧轨道" ref={leftDockRef}><Mag7DataPanel data={data} />{leftAssetGroups.map((group) => <AssetGroupPanel group={group} key={group.id} />)}</aside>
-      <aside className="editorial-side-dock is-right" aria-label="市场数据右侧轨道" ref={rightDockRef}>{rightAssetGroups.map((group) => <AssetGroupPanel group={group} key={group.id} />)}<CryptoDataPanel data={data} btc={btc} /><Day1BtcMetricsPanel data={data} /><div><SideNewsPanel news={snapshot?.news || []} /></div></aside>
+      <aside className="editorial-side-dock is-left" aria-label="市场数据左侧轨道" ref={leftDockRef}><Mag7DataPanel data={data} />{leftAssetGroups.map((group) => <AssetGroupPanel group={group} previous={previous} key={group.id} />)}</aside>
+      <aside className="editorial-side-dock is-right" aria-label="市场数据右侧轨道" ref={rightDockRef}>{rightAssetGroups.map((group) => <AssetGroupPanel group={group} previous={previous} key={group.id} />)}<CryptoDataPanel data={data} btc={btc} /><Day1BtcMetricsPanel data={data} /><div><SideNewsPanel news={snapshot?.news || []} /></div></aside>
     </> : null}
     <div className="editorial-wrap">
       {error ? <div className="editorial-error">{error}</div> : null}
       {brief?.cache.stale || brief?._pageCache?.state === 'stale' ? <p role="status" className="editorial-intelligence-foot">当前显示 {snapshot.date} {shanghaiTime(snapshot.generatedAt)} 的缓存简报，新版就绪后会自动显示。</p> : null}
 
+      {previous && <p role="status" className="editorial-intelligence-foot">部分行情正在补齐。标有“上期”的卡片来自 {shanghaiTime(previous.generatedAt)} 版，不计入本期在线数和计算。</p>}
       <section className="editorial-lead" aria-label="预留数据区域">
         <div className="editorial-lead-metrics"><div className="editorial-tile-grid">{data ? [
           ["美股 F&G", data.sentiment.stockFearGreed], ["VIX 波动率", data.sentiment.vix],
@@ -572,7 +599,7 @@ export function DailyBrief() {
       <div className="editorial-report-grid"><main className="editorial-main-column is-full">
 
         <section className="editorial-assets-section"><div className="editorial-section-head"><h2>跨资产数据矩阵</h2><small>YAHOO FINANCE · BINANCE · COINGECKO · COIN METRICS</small></div>
-          <div className="editorial-asset-groups" ref={assetGroupsRef}>{assetGroups.map((group) => <AssetGroupPanel group={group} key={group.id} />)}{!assetGroups.length ? <div className="editorial-assets-loading"><Radio size={17} />正在建立跨资产数据链路…</div> : null}</div>
+          <div className="editorial-asset-groups" ref={assetGroupsRef}>{assetGroups.map((group) => <AssetGroupPanel group={group} previous={previous} key={group.id} />)}{!assetGroups.length ? <div className="editorial-assets-loading"><Radio size={17} />正在建立跨资产数据链路…</div> : null}</div>
 
         </section>
 

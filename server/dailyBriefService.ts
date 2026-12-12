@@ -87,8 +87,22 @@ function hasDashboardReadings(snapshot: DailyBriefSnapshot) {
 async function atomicJsonWrite(filePath: string, value: unknown) {
   await mkdir(path.dirname(filePath), { recursive: true });
   const temporary = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  await rename(temporary, filePath);
+  try {
+    await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+    // Concurrent readers can briefly hold the destination open on Windows.
+    // Keep the previous complete file in place throughout the bounded retry.
+    for (let attempt = 0; ; attempt++) {
+      try { await rename(temporary, filePath); return; }
+      catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (attempt === 3 || !code || !['EBUSY', 'EPERM', 'EACCES'].includes(code)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 15 * 2 ** attempt));
+      }
+    }
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => console.warn('[daily-brief] temporary write cleanup failed'));
+    throw error;
+  }
 }
 
 export function createDailyBriefService(options: {
@@ -96,6 +110,7 @@ export function createDailyBriefService(options: {
   generate: GenerateBrief;
   generationTimeoutMs?: number;
   repairTasks?: () => DailyBriefRepairTask[];
+  reconcile?: (snapshot: DailyBriefSnapshot) => void;
   onSnapshot?: (snapshot: DailyBriefSnapshot) => Promise<unknown>;
   now?: () => Date;
 }) {
@@ -106,6 +121,8 @@ export function createDailyBriefService(options: {
   const repairs = new Map<string, Promise<void>>();
   let writes: Promise<unknown> = Promise.resolve();
   let currentSnapshot: DailyBriefSnapshot | null = null;
+  let previousQuotes: DailyBriefResponse['previousQuotes'];
+
   let restored: Promise<void> | undefined;
   let scheduledFlight: Promise<DailyBriefResponse> | undefined;
   let retryAt = 0;
@@ -114,7 +131,10 @@ export function createDailyBriefService(options: {
   async function restoreLatest() {
     await (restored ??= (async () => {
       currentSnapshot = await latest();
-      if (currentSnapshot) memory.set(locationsKey(currentSnapshot), currentSnapshot);
+      if (currentSnapshot) {
+        options.reconcile?.(currentSnapshot);
+        memory.set(locationsKey(currentSnapshot), currentSnapshot);
+      }
     })());
   }
 
@@ -123,7 +143,7 @@ export function createDailyBriefService(options: {
     lastNotified = snapshot.generatedAt;
     startRepairs(snapshot);
     // Warm the model summary after selective repairs so visitors reuse its final inputs.
-    void Promise.resolve(repairs.get(locationsKey(snapshot))).then(async () => {
+    void Promise.resolve(repairs.get(snapshot.generatedAt)).then(async () => {
       const completed = memory.get(locationsKey(snapshot)) || snapshot;
       if (completed.generatedAt === snapshot.generatedAt && isCurrentDailyBrief(completed, clock().getTime())) {
         await options.onSnapshot!(completed);
@@ -243,10 +263,15 @@ export function createDailyBriefService(options: {
       }
       await atomicJsonWrite(locations.file, snapshot);
       await atomicJsonWrite(path.join(root, "latest.json"), snapshot);
+      // Keep only the immediately preceding issue's public delayed quotes
+      // in memory. Never combine editions in the persisted or scored data.
+      const prior = previous?.editorial?.assetGroups.flatMap(group => group.items)
+        .filter(item => item.marketState === 'DELAYED' && Number(item.price) > 0 && Number.isFinite(item.price));
+      previousQuotes = prior?.length && previous && Date.parse(previous.generatedAt) < Date.parse(snapshot.generatedAt)
+        ? { generatedAt: previous.generatedAt, items: prior } : undefined;
       memory.set(locations.key, snapshot);
       currentSnapshot = snapshot;
       for (const key of [...memory.keys()]) if (memory.size > 4 && key !== locations.key) memory.delete(key);
-      notifySnapshot(snapshot);
       void cleanupHistory();
       return {
         snapshot,
@@ -263,7 +288,13 @@ export function createDailyBriefService(options: {
     const active = running.get(key);
     if (active) return active;
     const request = generate(window, force)
+      .then(response => {
+        // Repairs must start after the generation lock has been released.
+        if (response.cache.generated) notifySnapshot(response.snapshot);
+        return response;
+      })
       .catch(async (error) => {
+        console.warn('[daily-brief] generation failed', (error as NodeJS.ErrnoException)?.code || (error as Error)?.name);
         const fallback = await latest();
         if (fallback)
           return {
@@ -329,7 +360,14 @@ export function createDailyBriefService(options: {
   }
 
   function pageResponse(response: DailyBriefResponse): DailyBriefResponse {
-    return { ...response, _pageCache: {
+    const old = previousQuotes;
+    const missing = response.snapshot.editorial?.assetGroups.flatMap(group => group.items)
+      .filter(item => item.price === null) || [];
+    const references = old && missing.length && clock().getTime() - Date.parse(old.generatedAt) < 2 * 3600_000
+      && Date.parse(response.snapshot.generatedAt) > Date.parse(old.generatedAt)
+      ? old.items.filter(item => missing.some(row => row.symbol === item.symbol && row.sourceUrl && row.sourceUrl === item.sourceUrl))
+      : [];
+    return { ...response, ...(old && references.length ? { previousQuotes: { generatedAt: old.generatedAt, items: references } } : {}), _pageCache: {
       state: isFreshDailyBrief(response.snapshot, clock().getTime()) ? 'fresh' : 'stale',
       storedAt: response.snapshot.generatedAt,
       expiresAt: new Date(dailyBriefExpiresAt(response.snapshot)).toISOString(),
@@ -364,7 +402,7 @@ export function createDailyBriefService(options: {
   function startRepairs(snapshot: DailyBriefSnapshot) {
     if (!options.repairTasks || !snapshot.editorial || !isFreshDailyBrief(snapshot, clock().getTime())) return;
     const locations = pathsFor(snapshot);
-    if (repairs.has(locations.key)) return;
+    if (repairs.has(snapshot.generatedAt)) return;
     const task = runDailyBriefRepairs({ tasks: options.repairTasks(), now: () => clock().getTime(),
       active: () => isFreshDailyBrief(snapshot, clock().getTime()) && (memory.get(locations.key)?.generatedAt ?? snapshot.generatedAt) === snapshot.generatedAt,
       get: () => memory.get(locations.key) || snapshot,
@@ -378,10 +416,11 @@ export function createDailyBriefService(options: {
             if (!current || current.generatedAt !== snapshot.generatedAt) return;
             const draft = structuredClone(current);
             change(draft);
-            if (JSON.stringify(draft) === JSON.stringify(current)) return;
+            options.reconcile?.(draft);
             const { repair: _beforeRepair, ...beforeData } = current;
             const { repair: _afterRepair, ...afterData } = draft;
             if (JSON.stringify(beforeData) !== JSON.stringify(afterData)) draft.updatedAt = clock().toISOString();
+            else if (JSON.stringify(_beforeRepair) === JSON.stringify(_afterRepair)) return;
             await atomicJsonWrite(locations.file, draft);
             await atomicJsonWrite(path.join(root, 'latest.json'), draft);
             memory.set(locations.key, draft);
@@ -394,8 +433,9 @@ export function createDailyBriefService(options: {
         writes = write.catch(() => undefined);
         return write;
       },
-    }).catch(() => undefined).finally(() => repairs.delete(locations.key));
-    repairs.set(locations.key, task);
+    }).catch(() => console.warn('[daily-brief] repair pass failed', locations.key))
+      .finally(() => repairs.delete(snapshot.generatedAt));
+    repairs.set(snapshot.generatedAt, task);
   }
 
   function schedule(onError: (error: unknown) => void = () => undefined) {

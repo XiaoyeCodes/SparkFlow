@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import { hierarchy, treemap } from 'd3-hierarchy';
 import { geoGraticule10, geoNaturalEarth1, geoPath } from 'd3-geo';
@@ -42,6 +42,7 @@ import { startQuotePolling } from '../lib/realtimeQuotes';
 import { reconcileTerminalRegionalIndices } from '../lib/terminalRegionalIndices';
 import { publicDataExpiresAt } from '../lib/publicDataPolicy';
 import { acquireTerminalGlobeRenderer, releaseTerminalGlobeRenderer, terminalEarthTexture, terminalEarthMaterial, terminalGlobePrepared, prepareTerminalGlobeResources } from '../lib/terminalGlobeResources';
+import { leaderMask, markerClip, placeMarketLabels, targetRadius, type MarkerPoint, type MarkerSize } from '../lib/marketMarkerLayout';
 import { getMarketSessionStatus, getNextCoreMarketOpenAt } from '../lib/marketSessions';
 import { FinancialConditionsCard } from './FinancialConditionsCard';
 import { TerminalDailyDigests } from './TerminalDailyDigests';
@@ -288,6 +289,11 @@ type RiskSentimentPayload = {
     fearGreed: RiskSentimentMetric;
   };
 };
+
+function usableRiskMetric(metric: RiskSentimentMetric | undefined, id: RiskSentimentId): metric is RiskSentimentMetric {
+  return metric?.id === id && Number.isFinite(metric.value)
+    && metric.status !== 'unavailable' && metric.provider !== 'FRED';
+}
 
 function emptyRiskMetrics(): RiskSentimentPayload['metrics'] {
   const metric = (id: RiskSentimentId): RiskSentimentMetric => ({ id, label: id, value: null, display: '待更新',
@@ -990,8 +996,7 @@ function RiskSentimentSwitcher({
 }) {
   const [activeId, setActiveId] = useState<RiskSentimentId>('vix');
   const candidate = activeId === 'fear-greed' ? metrics?.fearGreed : metrics?.[activeId];
-  const candidateValid = candidate?.value !== null && candidate?.value !== undefined && Number.isFinite(candidate.value)
-    && candidate.status !== 'unavailable' && candidate.provider !== 'FRED';
+  const candidateValid = usableRiskMetric(candidate, activeId);
   // Ignore legacy FRED snapshots while the new provider chain refreshes.
   const fallbackAvailable = activeId === 'vix' && fallbackVix.value !== null && fallbackVix.value !== undefined
     && Number.isFinite(fallbackVix.value) && !fallbackVix.sourceUrl?.includes('fred.stlouisfed.org');
@@ -1223,6 +1228,7 @@ function latLngToVector(lat: number, lon: number, radius: number) {
 }
 
 const MARKET_MARKER_MERGE_DISTANCE_KM = 50;
+const GLOBE_MARKER_RADIUS = 0.038;
 const HIDDEN_MARKER_LABEL_IDS = new Set(['euro']);
 const MARKER_LABEL_PRIORITY = new Map([
   ['us', 0],
@@ -1293,11 +1299,152 @@ function MiniLine({ history, color = '#61dfff' }: { history: HistoryPoint[]; col
   );
 }
 
+// The phone desktop view can be both scaled and rotated. Work in local CSS pixels
+// even if the press started on a child button or the pointer is captured later.
+function mapPointer(view: HTMLElement, event: { clientX: number; clientY: number }) {
+  const rect = view.getBoundingClientRect();
+  const x = (event.clientX - rect.left) / Math.max(1, rect.width);
+  const y = (event.clientY - rect.top) / Math.max(1, rect.height);
+  const portrait = view.closest('.macro-phone-desktop-portrait');
+  return {
+    x: (portrait ? y : x) * view.clientWidth,
+    y: (portrait ? 1 - x : y) * view.clientHeight,
+  };
+}
+
+function beginMapPress(view: HTMLElement, event: PointerEvent) {
+  // Let buttons keep native clicks. Only transfer capture after a real drag.
+  const button = (event.target as Element).closest('button');
+  (button ?? view).setPointerCapture(event.pointerId);
+  return { pointerId: event.pointerId, ...mapPointer(view, event), moving: false };
+}
+
+function mapDragPoint(view: HTMLElement, event: PointerEvent, press: ReturnType<typeof beginMapPress>) {
+  const point = mapPointer(view, event);
+  if (!press.moving) {
+    if (Math.hypot(point.x - press.x, point.y - press.y) < 4) return;
+    press.moving = true;
+    view.setPointerCapture(event.pointerId);
+  }
+  return point;
+}
+
+type MarkerFrame = { points: MarkerPoint[]; viewport: MarkerSize };
+
+function useMarketMarkerLayer(clusters: MarketMarkerCluster[], globe: boolean) {
+  const layerRef = useRef<HTMLDivElement>(null);
+  const latest = useRef<MarkerFrame>();
+  const draw = useRef<(frame: MarkerFrame) => void>();
+  const update = useCallback((points: MarkerPoint[], viewport: MarkerSize) => {
+    // The globe can be locked on a country while its pulse animation continues.
+    const last = latest.current;
+    if (last?.viewport === viewport && last.points.length === points.length && points.every((p, i) => {
+      const prev = last.points[i];
+      return p.id === prev.id && p.showLabel === prev.showLabel &&
+        p.x === prev.x && p.y === prev.y && p.radius === prev.radius;
+    })) return;
+    latest.current = { points, viewport };
+    draw.current?.(latest.current);
+  }, []);
+
+  useLayoutEffect(() => {
+    const layer = layerRef.current;
+    if (!layer) return;
+    const sizes = new Map<string, MarkerSize>();
+    const elements = Array.from(layer.querySelectorAll<HTMLElement>('[data-marker-id]'), anchor => ({
+      id: anchor.dataset.markerId!,
+      anchor,
+      labels: anchor.querySelector<HTMLElement>('.macro-marker-labels')!,
+      hit: anchor.querySelector<HTMLElement>('.macro-marker-hit')!,
+      line: anchor.querySelector<HTMLElement>('.macro-marker-leader')!,
+    }));
+    // Measure on content, font or breakpoint changes, never in the animation loop.
+    const observer = new ResizeObserver(entries => {
+      for (const { target, contentRect } of entries) {
+        sizes.set(target.parentElement!.dataset.markerId!, contentRect);
+      }
+      if (latest.current) draw.current?.(latest.current);
+    });
+    for (const { id, labels } of elements) {
+      sizes.set(id, { width: labels.offsetWidth, height: labels.offsetHeight });
+      observer.observe(labels);
+    }
+    draw.current = ({ points, viewport }) => {
+      const placed = placeMarketLabels(points, sizes, viewport, globe);
+      for (const { id, anchor, labels, hit, line } of elements) {
+        const point = points.find(p => p.id === id);
+        anchor.style.visibility = point ? 'visible' : 'hidden';
+        if (!point) continue;
+        anchor.style.transform = `translate3d(${point.x}px, ${point.y}px, 0)`;
+        hit.style.width = hit.style.height = `${targetRadius(point) * 2}px`;
+        hit.style.clipPath = markerClip(point, points);
+        const box = placed.get(id);
+        labels.style.visibility = line.style.visibility = box ? '' : 'hidden';
+        if (!box) continue;
+        const start = point.radius + 1;
+        const length = Math.max(0, box.y - point.y - start);
+        line.style.transform = `translateY(${start}px)`;
+        line.style.height = `${length}px`;
+        line.style.maskImage = leaderMask(point, points, placed, start, length);
+        labels.style.transform = `translate3d(${box.x - point.x}px, ${box.y - point.y}px, 0)`;
+      }
+    };
+    if (latest.current) draw.current(latest.current);
+    return () => { observer.disconnect(); draw.current = undefined; };
+  }, [clusters, globe]);
+
+  return { layerRef, update };
+}
+
+function MarketMarkers({ layerRef, clusters, globe = false, selectedId, onSelect, onPrefetch }: {
+  layerRef: React.RefObject<HTMLDivElement>;
+  clusters: MarketMarkerCluster[];
+  globe?: boolean;
+  selectedId?: string;
+  onSelect: (quote: Quote) => void;
+  onPrefetch: (quote: Quote) => void;
+}) {
+  return (
+    <div ref={layerRef} className="macro-marker-layer">
+      {clusters.map(({ id, primary, quotes, isLive }) => (
+        <div key={id} data-marker-id={id} className={`macro-marker${globe ? '' : ' macro-map-marker-cluster'}`}>
+          <button
+            type="button"
+            className="macro-marker-hit"
+            aria-label={`查看${primary.name}市场概览`}
+            tabIndex={-1}
+            onPointerEnter={() => onPrefetch(primary)}
+            onClick={() => onSelect(primary)}
+          />
+          {!globe && <i aria-hidden="true" className={`macro-map-shared-marker ${primary.changePercent >= 0 ? 'up' : 'down'} ${isLive ? 'live' : ''}`} />}
+          <i aria-hidden="true" className="macro-marker-leader" />
+          <div className={`macro-marker-labels${globe ? '' : ' macro-map-cluster-labels'}`}>
+            {quotes.map(quote => (
+              <button
+                key={quote.id}
+                type="button"
+                className={`macro-marker-label${globe ? ' macro-holo-label' : ''}${selectedId === quote.id ? ' active' : ''}`}
+                data-index-id={quote.id}
+                title={`${quote.name} ${formatNumber(quote.price)} ${signed(quote.changePercent)} · 报价截至 ${quote.updatedAt || '来源未提供时间'} · ${quote.sourceUrl}`}
+                onPointerEnter={() => onPrefetch(quote)}
+                onFocus={() => onPrefetch(quote)}
+                onClick={() => onSelect(quote)}
+              >
+                <span>{quote.name}</span>
+                <b className={trendClass(quote.changePercent)}>{signed(quote.changePercent)}</b>
+              </button>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function HologramGlobe({
   markets,
   selectedId,
   focusCountry,
-  localCoordinateSpace = false,
   onSelect,
   onPrefetch,
   onUnlockFocus,
@@ -1305,35 +1452,26 @@ function HologramGlobe({
   markets: Quote[];
   selectedId?: string;
   focusCountry: GlobeCountryFocus;
-  localCoordinateSpace?: boolean;
   onSelect: (quote: Quote) => void;
   onPrefetch: (quote: Quote) => void;
   onUnlockFocus: () => void;
 }) {
   const markerClusters = useMemo(() => clusterMarketMarkers(markets), [markets]);
   const mount = useRef<HTMLDivElement | null>(null);
-  const callbackRef = useRef(onSelect);
+  const { layerRef, update: positionMarkers } = useMarketMarkerLayer(markerClusters, true);
   const selectedRef = useRef(selectedId);
-  const marketsRef = useRef(markets);
-  const quoteMapRef = useRef(new Map(markets.map((quote) => [quote.id, quote])));
   const markerClustersRef = useRef(markerClusters);
   const syncMarkerClustersRef = useRef<((clusters: MarketMarkerCluster[]) => void) | null>(null);
   const focusCountryRef = useRef(focusCountry);
   const focusControllerRef = useRef<((country: GlobeCountryFocus) => void) | null>(null);
   const unlockFocusRef = useRef(onUnlockFocus);
-  const [labels, setLabels] = useState<Array<{ quote: Quote; markerY: number; x: number; y: number; visible: boolean }>>([]);
 
-  useEffect(() => { callbackRef.current = onSelect; }, [onSelect]);
   useEffect(() => { selectedRef.current = selectedId; }, [selectedId]);
   useEffect(() => { unlockFocusRef.current = onUnlockFocus; }, [onUnlockFocus]);
   useEffect(() => {
     focusCountryRef.current = focusCountry;
     focusControllerRef.current?.(focusCountry);
   }, [focusCountry]);
-  useEffect(() => {
-    marketsRef.current = markets;
-    quoteMapRef.current = new Map(markets.map((quote) => [quote.id, quote]));
-  }, [markets]);
   useEffect(() => {
     markerClustersRef.current = markerClusters;
     syncMarkerClustersRef.current?.(markerClusters);
@@ -1415,7 +1553,7 @@ function HologramGlobe({
       const group = new THREE.Group();
       group.position.copy(latLngToVector(quote.latitude, quote.longitude, 1.79));
       const color = quote.changePercent >= 0 ? '#ff667d' : '#38e7b2';
-      const markerGeometry = new THREE.SphereGeometry(0.038, 20, 20);
+      const markerGeometry = new THREE.SphereGeometry(GLOBE_MARKER_RADIUS, 20, 20);
       const markerMaterial = new THREE.MeshBasicMaterial({ color });
       const marker = new THREE.Mesh(markerGeometry, markerMaterial);
       const pulseGeometry = new THREE.RingGeometry(0.056, 0.078, 28);
@@ -1454,6 +1592,9 @@ function HologramGlobe({
         existing.quoteIds = cluster.quotes.map((quote) => quote.id);
         existing.longitude = cluster.primary.longitude;
         existing.isLive = cluster.isLive;
+        const color = cluster.primary.changePercent >= 0 ? '#ff667d' : '#38e7b2';
+        existing.markerMaterial.color.set(color);
+        existing.pulseMaterial.color.set(color);
         existing.group.position.copy(latLngToVector(cluster.primary.latitude, cluster.primary.longitude, 1.79));
         existing.pulse.lookAt(existing.group.position.clone().multiplyScalar(2));
         return existing;
@@ -1463,9 +1604,7 @@ function HologramGlobe({
     syncMarkerClustersRef.current = syncMarkerClusters;
     syncMarkerClusters(markerClustersRef.current);
 
-    const raycaster = new THREE.Raycaster();
-    const pointer = new THREE.Vector2();
-    const drag = { active: false, moved: false, x: 0, y: 0 };
+    let drag: ReturnType<typeof beginMapPress> | null = null;
     const target = { x: root.rotation.x, y: root.rotation.y };
     // Match the reference composition: the globe occupies about 69% of the stage height.
     const defaultGlobeZoom = 0.72;
@@ -1492,28 +1631,9 @@ function HologramGlobe({
     focusControllerRef.current = applyCountryFocus;
     applyCountryFocus(focusCountryRef.current);
 
-    const viewportSize = () => {
-      if (localCoordinateSpace) {
-        return {
-          width: Math.max(1, host.clientWidth),
-          height: Math.max(1, host.clientHeight),
-        };
-      }
-      const rect = host.getBoundingClientRect();
-      return {
-        width: Math.max(1, rect.width),
-        height: Math.max(1, rect.height),
-      };
-    };
-    const pointerPosition = (event: PointerEvent) => {
-      if (localCoordinateSpace) {
-        return { x: event.offsetX, y: event.offsetY };
-      }
-      const rect = host.getBoundingClientRect();
-      return { x: event.clientX - rect.left, y: event.clientY - rect.top };
-    };
+    let size = { width: 1, height: 1 };
     const resize = () => {
-      const size = viewportSize();
+      size = { width: Math.max(1, host.clientWidth), height: Math.max(1, host.clientHeight) };
       const aspect = size.width / size.height;
       const cssPixels = Math.max(1, size.width * size.height);
       const adaptivePixelRatio = Math.sqrt(4_000_000 / cssPixels);
@@ -1528,25 +1648,18 @@ function HologramGlobe({
     observer.observe(host);
 
     const handleDown = (event: PointerEvent) => {
-      const point = pointerPosition(event);
-      drag.active = true;
-      drag.moved = false;
-      drag.x = point.x;
-      drag.y = point.y;
-      host.setPointerCapture(event.pointerId);
+      if (!drag && event.button === 0) drag = beginMapPress(host, event);
     };
     const handleMove = (event: PointerEvent) => {
-      if (!drag.active) return;
-      const point = pointerPosition(event);
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      const point = mapDragPoint(host, event, drag);
+      if (!point) return;
       const dx = point.x - drag.x;
       const dy = point.y - drag.y;
-      if (Math.abs(dx) + Math.abs(dy) > 2) {
-        drag.moved = true;
-        if (lockedCountry) {
-          lockedCountry = null;
-          focusCountryRef.current = null;
-          unlockFocusRef.current();
-        }
+      if (lockedCountry) {
+        lockedCountry = null;
+        focusCountryRef.current = null;
+        unlockFocusRef.current();
       }
       target.y += dx * 0.008;
       target.x = THREE.MathUtils.clamp(target.x + dy * 0.006, -0.78, 0.78);
@@ -1554,21 +1667,9 @@ function HologramGlobe({
       drag.y = point.y;
     };
     const handleUp = (event: PointerEvent) => {
-      drag.active = false;
+      if (drag?.pointerId !== event.pointerId) return;
+      drag = null;
       if (host.hasPointerCapture(event.pointerId)) host.releasePointerCapture(event.pointerId);
-      if (drag.moved) return;
-      const size = viewportSize();
-      const point = pointerPosition(event);
-      pointer.set(
-        (point.x / size.width) * 2 - 1,
-        -((point.y / size.height) * 2 - 1),
-      );
-      raycaster.setFromCamera(pointer, camera);
-      const hit = raycaster.intersectObjects(nodes.map((item) => item.group.children[0]))[0];
-      if (!hit) return;
-      const node = nodes.find((item) => item.group.children[0] === hit.object);
-      const quote = node ? marketsRef.current.find((item) => item.id === node.id) : undefined;
-      if (quote) callbackRef.current(quote);
     };
     const handleWheel = (event: WheelEvent) => {
       event.preventDefault();
@@ -1581,17 +1682,18 @@ function HologramGlobe({
     host.addEventListener('pointerdown', handleDown);
     host.addEventListener('pointermove', handleMove);
     host.addEventListener('pointerup', handleUp);
+    host.addEventListener('pointercancel', handleUp);
     host.addEventListener('wheel', handleWheel, { passive: false });
 
     let animationFrame = 0;
-    let tick = 0;
     const clock = new THREE.Clock();
     const markerWorld = new THREE.Vector3();
     const markerNormal = new THREE.Vector3();
     const markerToCamera = new THREE.Vector3();
+    const projected = new THREE.Vector3();
     const animate = () => {
       const delta = Math.min(clock.getDelta(), 0.05);
-      if (!drag.active && !lockedCountry) target.y += delta * 0.024;
+      if (!drag && !lockedCountry) target.y += delta * 0.024;
       const rotationBlend = 1 - Math.exp(-delta * 4.35);
       const zoomBlend = 1 - Math.exp(-delta * 7);
       root.rotation.x += (target.x - root.rotation.x) * rotationBlend;
@@ -1600,50 +1702,28 @@ function HologramGlobe({
       camera.position.z = baseCameraZ / zoom.current;
       camera.updateMatrixWorld();
       root.updateMatrixWorld(true);
-      const quoteMap = quoteMapRef.current;
-      nodes.forEach(({ id, quoteIds, longitude, group, markerMaterial, pulse, pulseMaterial, isLive }) => {
-        const quote = quoteMap.get(id);
-        if (!quote) return;
-        group.getWorldPosition(markerWorld);
+      const points: MarkerPoint[] = [];
+      const pulseTime = Date.now() * 0.003;
+      for (const { id, quoteIds, longitude, group, pulse, pulseMaterial, isLive } of nodes) {
+        // The root matrix was updated above. Share the same projection with the labels.
+        markerWorld.setFromMatrixPosition(group.matrixWorld);
         const facing = markerNormal.copy(markerWorld).normalize()
           .dot(markerToCamera.copy(camera.position).sub(markerWorld).normalize());
         group.visible = facing > 0.08;
-        const color = quote.changePercent >= 0 ? '#ff667d' : '#38e7b2';
-        markerMaterial.color.set(color);
-        pulseMaterial.color.set(color);
         pulse.visible = isLive;
         const active = Boolean(selectedRef.current && quoteIds.includes(selectedRef.current));
-        const scale = (active ? 1.35 : 1) + Math.sin(Date.now() * 0.003 + longitude) * 0.08;
+        const scale = (active ? 1.35 : 1) + Math.sin(pulseTime + longitude) * 0.08;
         pulse.scale.setScalar(scale);
         pulseMaterial.opacity = active ? 0.9 : 0.42;
-      });
-      if (tick++ % 3 === 0) {
-        const size = viewportSize();
-        const projectedLabels = nodes.flatMap(({ quoteIds, group }) => {
-          const world = group.getWorldPosition(new THREE.Vector3());
-          const facing = world.clone().normalize().dot(camera.position.clone().sub(world).normalize());
-          const projected = world.clone().project(camera);
-          const rawX = (projected.x * 0.5 + 0.5) * size.width;
-          const rawY = (-projected.y * 0.5 + 0.5) * size.height;
-          const visible = facing > 0.18
-            && projected.z < 1
-            && rawX > 68
-            && rawX < size.width - 68
-            && rawY > 34
-            && rawY < size.height - 42;
-          return quoteIds.flatMap((quoteId, index) => {
-            const quote = quoteMap.get(quoteId);
-            return quote ? [{
-              quote,
-              x: rawX,
-              markerY: rawY,
-              y: rawY + 30 + index * 19,
-              visible,
-            }] : [];
-          });
-        });
-        setLabels(projectedLabels);
+        if (!group.visible) continue;
+        projected.copy(markerWorld).project(camera);
+        const x = (projected.x * 0.5 + 0.5) * size.width;
+        const y = (-projected.y * 0.5 + 0.5) * size.height;
+        if (projected.z >= 1 || x < 0 || x > size.width || y < 0 || y > size.height) continue;
+        const radius = GLOBE_MARKER_RADIUS * size.height * camera.projectionMatrix.elements[5] / (2 * (camera.position.z - markerWorld.z));
+        points.push({ id, x, y, radius, showLabel: facing > 0.18 });
       }
+      positionMarkers(points, size);
       renderer.render(scene, camera);
       animationFrame = requestAnimationFrame(animate);
     };
@@ -1659,6 +1739,7 @@ function HologramGlobe({
       host.removeEventListener('pointerdown', handleDown);
       host.removeEventListener('pointermove', handleMove);
       host.removeEventListener('pointerup', handleUp);
+      host.removeEventListener('pointercancel', handleUp);
       host.removeEventListener('wheel', handleWheel);
       if (renderer.domElement.parentElement === host) host.removeChild(renderer.domElement);
       earthGeometry.dispose();
@@ -1669,27 +1750,11 @@ function HologramGlobe({
       nodes.forEach(disposeMarkerNode);
       releaseTerminalGlobeRenderer();
     };
-  }, [localCoordinateSpace]);
+  }, [positionMarkers]);
 
   return (
     <div ref={mount} className="macro-holo" aria-label="可旋转全球市场地球">
-      {labels.map(({ quote, markerY, x, y, visible }) => visible ? (
-        <button
-          key={quote.id}
-          type="button"
-          className={`macro-holo-label ${selectedId === quote.id ? 'active' : ''}`}
-          data-index-id={quote.id}
-          title={`${quote.name} ${formatNumber(quote.price)} ${signed(quote.changePercent)} · 报价截至 ${quote.updatedAt || '来源未提供时间'} · ${quote.sourceUrl}`}
-          style={{ transform: `translate3d(${x}px, ${y}px, 0) translateX(-50%)` }}
-          onPointerEnter={() => onPrefetch(quote)}
-          onFocus={() => onPrefetch(quote)}
-          onClick={(event) => { event.stopPropagation(); onSelect(quote); }}
-        >
-          <i className="macro-holo-leader" style={{ height: Math.max(9, y - markerY - 3) }} />
-          <span>{quote.name}</span>
-          <b className={trendClass(quote.changePercent)}>{signed(quote.changePercent)}</b>
-        </button>
-      ) : null)}
+      <MarketMarkers layerRef={layerRef} clusters={markerClusters} globe selectedId={selectedId} onSelect={onSelect} onPrefetch={onPrefetch} />
     </div>
   );
 }
@@ -2017,7 +2082,7 @@ function InteractiveFlatMap({
   onPrefetch: (quote: Quote) => void;
 }) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const dragRef = useRef<{ pointerId: number; x: number; y: number; originX: number; originY: number } | null>(null);
+  const dragRef = useRef<(ReturnType<typeof beginMapPress> & { originX: number; originY: number }) | null>(null);
   const [dragging, setDragging] = useState(false);
   const [transform, setTransform] = useState({ scale: 1, x: 0, y: 0 });
   const [size, setSize] = useState({ width: 1200, height: 680 });
@@ -2036,8 +2101,8 @@ function InteractiveFlatMap({
     const viewport = viewportRef.current;
     if (!viewport) return undefined;
     const update = () => {
-      const rect = viewport.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) setSize({ width: rect.width, height: rect.height });
+      const { clientWidth: width, clientHeight: height } = viewport;
+      if (width && height) setSize({ width, height });
     };
     update();
     const observer = new ResizeObserver(update);
@@ -2045,15 +2110,30 @@ function InteractiveFlatMap({
     return () => observer.disconnect();
   }, []);
 
-  const projection = useMemo(() => geoNaturalEarth1().fitExtent(
-    [[20, 16], [Math.max(21, size.width - 20), Math.max(17, size.height - 16)]],
-    WORLD_SPHERE,
-  ), [size.height, size.width]);
+  const { layerRef, update: positionMarkers } = useMarketMarkerLayer(markerClusters, false);
+  const projection = useMemo(() => {
+    // Reserve space below the narrow map for the stacked captions.
+    const lift = size.width < 600 ? Math.min(50, size.height * 0.1) : 0;
+    return geoNaturalEarth1().fitExtent(
+      [[20, 16 - lift], [Math.max(21, size.width - 20), Math.max(17, size.height - 16) - lift]],
+      WORLD_SPHERE,
+    );
+  }, [size.height, size.width]);
   const mapPath = useMemo(() => geoPath(projection), [projection]);
   const projectedMarkets = useMemo(() => markerClusters.flatMap((cluster) => {
     const point = projection([cluster.primary.longitude, cluster.primary.latitude]);
     return point ? [{ cluster, left: point[0], top: point[1] }] : [];
   }), [markerClusters, projection]);
+
+  useLayoutEffect(() => {
+    const points = projectedMarkets.map(({ cluster, left, top }) => ({
+      id: cluster.id,
+      x: size.width / 2 + (left - size.width / 2) * transform.scale + transform.x,
+      y: size.height / 2 + (top - size.height / 2) * transform.scale + transform.y,
+      radius: 3.5, showLabel: true,
+    })).filter(p => p.x >= 0 && p.x <= size.width && p.y >= 0 && p.y <= size.height);
+    positionMarkers(points, size);
+  }, [positionMarkers, projectedMarkets, size, transform]);
 
   const reset = useCallback(() => setTransform({ scale: 1, x: 0, y: 0 }), []);
 
@@ -2069,10 +2149,11 @@ function InteractiveFlatMap({
           y: current.y * centerRatio,
         };
       }
-      const rect = viewportRef.current?.getBoundingClientRect();
-      if (!rect || clientX === undefined || clientY === undefined) return { ...current, scale };
-      const pointX = clientX - rect.left - rect.width / 2;
-      const pointY = clientY - rect.top - rect.height / 2;
+      const view = viewportRef.current;
+      if (!view || clientX === undefined || clientY === undefined) return { ...current, scale };
+      const point = mapPointer(view, { clientX, clientY });
+      const pointX = point.x - view.clientWidth / 2;
+      const pointY = point.y - view.clientHeight / 2;
       const ratio = scale / current.scale;
       return {
         scale,
@@ -2083,28 +2164,26 @@ function InteractiveFlatMap({
   }, []);
 
   const handlePointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    if ((event.target as HTMLElement).closest('button')) return;
+    if (event.button !== 0 || dragRef.current || (event.target as Element).closest('.macro-map-controls')) return;
     dragRef.current = {
-      pointerId: event.pointerId,
-      x: event.clientX,
-      y: event.clientY,
+      ...beginMapPress(event.currentTarget, event.nativeEvent),
       originX: transform.x,
       originY: transform.y,
     };
-    event.currentTarget.setPointerCapture(event.pointerId);
-    setDragging(true);
   }, [transform.x, transform.y]);
 
   const handlePointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    const maxX = rect.width * Math.max(0.45, transform.scale * 0.55);
-    const maxY = rect.height * Math.max(0.45, transform.scale * 0.55);
-    const x = Math.max(-maxX, Math.min(maxX, drag.originX + event.clientX - drag.x));
-    const y = Math.max(-maxY, Math.min(maxY, drag.originY + event.clientY - drag.y));
+    const point = mapDragPoint(event.currentTarget, event.nativeEvent, drag);
+    if (!point) return;
+    if (!dragging) setDragging(true);
+    const maxX = event.currentTarget.clientWidth * Math.max(0.45, transform.scale * 0.55);
+    const maxY = event.currentTarget.clientHeight * Math.max(0.45, transform.scale * 0.55);
+    const x = Math.max(-maxX, Math.min(maxX, drag.originX + point.x - drag.x));
+    const y = Math.max(-maxY, Math.min(maxY, drag.originY + point.y - drag.y));
     setTransform((current) => ({ ...current, x, y }));
-  }, [transform.scale]);
+  }, [dragging, transform.scale]);
 
   const stopDragging = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (dragRef.current?.pointerId !== event.pointerId) return;
@@ -2146,32 +2225,7 @@ function InteractiveFlatMap({
             </g>
           </g>
         </svg>
-        {projectedMarkets.map(({ cluster, left, top }) => (
-          <div
-            key={cluster.id}
-            className="macro-map-marker-cluster"
-            style={{
-              left: size.width / 2 + (left - size.width / 2) * transform.scale + transform.x,
-              top: size.height / 2 + (top - size.height / 2) * transform.scale + transform.y,
-            }}
-          >
-            <i className={`macro-map-shared-marker ${cluster.primary.changePercent >= 0 ? 'up' : 'down'} ${cluster.isLive ? 'live' : ''}`} />
-            <div className="macro-map-cluster-labels">
-              {cluster.quotes.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onPointerEnter={() => onPrefetch(item)}
-                  onFocus={() => onPrefetch(item)}
-                  onClick={() => onSelect(item)}
-                >
-                  <span>{item.name}</span>
-                  <b className={trendClass(item.changePercent)}>{signed(item.changePercent)}</b>
-                </button>
-              ))}
-            </div>
-          </div>
-        ))}
+        <MarketMarkers layerRef={layerRef} clusters={markerClusters} onSelect={onSelect} onPrefetch={onPrefetch} />
       </div>
       <div className="macro-map-controls">
         <button type="button" onClick={() => zoom(transform.scale * 1.25)} title="放大地图" aria-label="放大地图"><Plus size={15} /></button>
@@ -2242,7 +2296,9 @@ export function GlobalMacroCommandCenter({ onOpenMarket }: { onOpenMarket: (mark
     const metrics = peekPublicData<RiskSentimentPayload>('/api/global-risk-sentiment')?.metrics || emptyRiskMetrics();
     for (const id of RISK_SENTIMENT_ORDER) {
       const prepared = peekPublicData<{ metric: RiskSentimentMetric }>(`/api/global-risk-sentiment/${id}`)?.metric;
-      if (prepared?.value !== null && prepared?.value !== undefined && prepared.status !== 'unavailable') metrics[id === 'fear-greed' ? 'fearGreed' : id] = prepared;
+      const key = id === 'fear-greed' ? 'fearGreed' : id;
+      if (usableRiskMetric(prepared, id) && (!usableRiskMetric(metrics[key], id)
+        || (prepared.updatedAt || '') >= (metrics[key].updatedAt || ''))) metrics[key] = prepared;
     }
     return metrics;
   });
@@ -2559,10 +2615,10 @@ export function GlobalMacroCommandCenter({ onOpenMarket }: { onOpenMarket: (mark
             { signal: controller.signal, maxAttempts: 1, timeoutMs: 30_000 });
           if (controller.signal.aborted) return;
           const next = payload.metric, key = id === 'fear-greed' ? 'fearGreed' : id;
-          if (next.id !== id || next.value === null || !Number.isFinite(next.value) || next.status === 'unavailable') throw new Error('无有效波动率观测');
+          if (!usableRiskMetric(next, id)) throw new Error('无有效波动率观测');
           setRiskSentiment(current => {
             const metrics = current || emptyRiskMetrics();
-            return !metrics[key].updatedAt || (next.updatedAt || '') >= metrics[key].updatedAt!
+            return !usableRiskMetric(metrics[key], id) || (next.updatedAt || '') >= (metrics[key].updatedAt || '')
               ? { ...metrics, [key]: next } : metrics;
           });
         } catch { delay = 60_000; }
@@ -2920,7 +2976,7 @@ export function GlobalMacroCommandCenter({ onOpenMarket }: { onOpenMarket: (mark
             {marketViewVisible && error ? <button type="button" className="macro-error" onClick={() => void load()}>{error} · 点击重试</button> : null}
             <div className={`macro-globe-wrap ${view === 'map' ? 'flat' : ''}`}>
               {view === 'globe' ? (
-                markets.length ? <HologramGlobe markets={markets} selectedId={selected?.id} focusCountry={globeFocus} localCoordinateSpace={phoneDesktopMode} onSelect={openQuote} onPrefetch={warmQuoteHeatmap} onUnlockFocus={() => setGlobeFocus(null)} /> : null
+                markets.length ? <HologramGlobe markets={markets} selectedId={selected?.id} focusCountry={globeFocus} onSelect={openQuote} onPrefetch={warmQuoteHeatmap} onUnlockFocus={() => setGlobeFocus(null)} /> : null
               ) : (
                 <InteractiveFlatMap markets={markets} onSelect={openQuote} onPrefetch={warmQuoteHeatmap} />
               )}

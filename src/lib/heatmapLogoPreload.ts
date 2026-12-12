@@ -23,7 +23,18 @@ function marketForEndpoint(endpoint: string) {
   return null;
 }
 
+// Yield background decoding during a gesture. Already started images still
+// finish, and a visible market never waits for the scroll debounce.
+let resume: ReturnType<typeof setTimeout> | undefined;
+function onScroll() {
+  if (!queue.length || location.pathname === '/market') return;
+  clearTimeout(resume);
+  resume = setTimeout(() => { resume = undefined; pump(); }, 160);
+}
+if (typeof window !== 'undefined') window.addEventListener('scroll', onScroll, { passive: true });
+
 function pump() {
+  if (resume && location.pathname !== '/market') return;
   while (active < CONCURRENCY && queue.length) queue.shift()!();
 }
 
